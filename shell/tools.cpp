@@ -291,9 +291,9 @@ using FnGetCursorFrameInfo = HCURSOR(WINAPI *)(HCURSOR, LPCWSTR, DWORD, LPDWORD,
 static int cursor_target_px() {
     DWORD base = 32, sz = sizeof base;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", L"CursorBaseSize", RRF_RT_REG_DWORD, nullptr, &base, &sz) == ERROR_SUCCESS) {
-        if (base >= 16 && base <= 256) return std::max(24, px(static_cast<int>(base)));
+        if (base >= 16 && base <= 256) return std::max(18, px(static_cast<int>(base) * 3 / 4));
     }
-    return std::max(24, px(32));
+    return std::max(18, px(24));
 }
 
 static bool render_live_windows_cursor(HDC dc, uint32_t *bits, int sz, bool pressed, HCURSOR cur, DWORD step, int &hot_x, int &hot_y) {
