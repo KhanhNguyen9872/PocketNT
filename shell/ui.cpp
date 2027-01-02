@@ -31,6 +31,41 @@ static AccentMode g_accent_mode = AccentMode::Default;
 static COLORREF g_custom_accent = RGB(0, 120, 212);
 static COLORREF g_android_accent = CLR_INVALID;
 static bool g_light_theme = false;
+static bool g_transparency = false;
+static bool g_accent_surfaces = false;
+static bool g_accent_titles = false;
+
+static COLORREF blend_rgb(COLORREF base, COLORREF tint, int pct) {
+    const int r = (GetRValue(base) * (100 - pct) + GetRValue(tint) * pct) / 100;
+    const int g = (GetGValue(base) * (100 - pct) + GetGValue(tint) * pct) / 100;
+    const int b = (GetBValue(base) * (100 - pct) + GetBValue(tint) * pct) / 100;
+    return RGB(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b, 0, 255));
+}
+
+static void apply_surface_palette() {
+    if (g_light_theme) {
+        kBar = RGB(243, 243, 243), kPanel = RGB(255, 255, 255), kBorder = RGB(200, 200, 200), kHover = RGB(229, 229, 229);
+        kActive = RGB(212, 212, 212), kField = RGB(255, 255, 255), kText = RGB(27, 27, 27);
+        kFaint = RGB(96, 96, 96), kAlert = RGB(255, 208, 160);
+    } else {
+        kBar = RGB(28, 28, 28), kPanel = RGB(36, 36, 36), kBorder = RGB(66, 66, 66), kHover = RGB(56, 56, 56);
+        kActive = RGB(66, 66, 66), kField = RGB(28, 28, 28), kText = RGB(242, 242, 242);
+        kFaint = RGB(160, 160, 160), kAlert = RGB(120, 66, 24);
+    }
+    if (g_accent_surfaces && !g_light_theme) {
+        const COLORREF dark_tint = blend_rgb(RGB(16, 16, 20), kAccent, 48);
+        kBar = blend_rgb(kBar, dark_tint, 78);
+        kPanel = blend_rgb(kPanel, dark_tint, 70);
+        kField = blend_rgb(kField, dark_tint, 62);
+        kBorder = blend_rgb(kBorder, kAccent, 30);
+        kHover = blend_rgb(kHover, kAccent, 24);
+        kActive = blend_rgb(kActive, kAccent, 34);
+    } else if (g_accent_surfaces && g_light_theme) {
+        kBar = blend_rgb(kBar, kAccent, 18);
+        kPanel = blend_rgb(kPanel, kAccent, 10);
+        kBorder = blend_rgb(kBorder, kAccent, 25);
+    }
+}
 
 static COLORREF effective_accent() {
     if (g_accent_mode == AccentMode::Android && g_android_accent != CLR_INVALID) return g_android_accent;
@@ -45,9 +80,36 @@ static void publish_accent(COLORREF c) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"ColorizationColor", REG_DWORD, &argb, sizeof argb);
 }
 
+bool is_light_theme() { return g_light_theme; }
 AccentMode accent_mode() { return g_accent_mode; }
 COLORREF custom_accent() { return g_custom_accent; }
 COLORREF android_accent() { return g_android_accent; }
+bool transparency_enabled() { return g_transparency; }
+bool accent_on_surfaces() { return g_accent_surfaces; }
+bool accent_on_titles() { return g_accent_titles; }
+
+void set_transparency(bool on) {
+    g_transparency = on;
+    const DWORD v = on ? 1u : 0u;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", REG_DWORD, &v, sizeof v);
+    RegSetKeyValueW(HKEY_CURRENT_USER, kKey, L"Transparency", REG_DWORD, &v, sizeof v);
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+}
+
+void set_accent_on_surfaces(bool on) {
+    g_accent_surfaces = on;
+    const DWORD v = on ? 1u : 0u;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"ColorPrevalence", REG_DWORD, &v, sizeof v);
+    apply_surface_palette();
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+}
+
+void set_accent_on_titles(bool on) {
+    g_accent_titles = on;
+    const DWORD v = on ? 1u : 0u;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"ColorPrevalence", REG_DWORD, &v, sizeof v);
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+}
 
 bool set_android_accent(COLORREF rgb) {
     if (rgb == g_android_accent) return false;
@@ -56,6 +118,7 @@ bool set_android_accent(COLORREF rgb) {
     if (g_accent_mode == AccentMode::Android) {
         kAccent = effective_accent();
         if (kAccent != before) {
+            apply_surface_palette();
             publish_accent(kAccent);
             SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
             return true;
@@ -74,6 +137,7 @@ void set_accent(AccentMode mode, COLORREF custom_rgb) {
     RegSetKeyValueW(HKEY_CURRENT_USER, kKey, L"AccentMode", REG_DWORD, &m, sizeof m);
     RegSetKeyValueW(HKEY_CURRENT_USER, kKey, L"AccentRgb", REG_DWORD, &rgb, sizeof rgb);
     kAccent = effective_accent();
+    apply_surface_palette();
     publish_accent(kAccent);
     SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
 }
@@ -99,15 +163,6 @@ void load_theme() {
     DWORD size = sizeof name;
     RegGetValueW(HKEY_CURRENT_USER, kKey, L"Theme", RRF_RT_REG_SZ, nullptr, name, &size);
     g_light_theme = !wcscmp(name, L"light");
-    if (g_light_theme) {
-        kBar = RGB(243, 243, 243), kPanel = RGB(255, 255, 255), kBorder = RGB(200, 200, 200), kHover = RGB(229, 229, 229);
-        kActive = RGB(212, 212, 212), kField = RGB(255, 255, 255), kText = RGB(27, 27, 27);
-        kFaint = RGB(96, 96, 96), kAlert = RGB(255, 208, 160);
-    } else {
-        kBar = RGB(28, 28, 28), kPanel = RGB(36, 36, 36), kBorder = RGB(66, 66, 66), kHover = RGB(56, 56, 56);
-        kActive = RGB(66, 66, 66), kField = RGB(28, 28, 28), kText = RGB(242, 242, 242);
-        kFaint = RGB(160, 160, 160), kAlert = RGB(120, 66, 24);
-    }
     DWORD mode = 0, msz = sizeof mode;
     if (RegGetValueW(HKEY_CURRENT_USER, kKey, L"AccentMode", RRF_RT_REG_DWORD, nullptr, &mode, &msz) == ERROR_SUCCESS && mode <= 2)
         g_accent_mode = static_cast<AccentMode>(mode);
@@ -116,7 +171,16 @@ void load_theme() {
     DWORD rgb = 0, rsz = sizeof rgb;
     if (RegGetValueW(HKEY_CURRENT_USER, kKey, L"AccentRgb", RRF_RT_REG_DWORD, nullptr, &rgb, &rsz) == ERROR_SUCCESS)
         g_custom_accent = RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+
+    DWORD val = 0, vsz = sizeof val;
+    g_transparency = (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &val, &vsz) == ERROR_SUCCESS) && (val != 0);
+    val = 0; vsz = sizeof val;
+    g_accent_surfaces = (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"ColorPrevalence", RRF_RT_REG_DWORD, nullptr, &val, &vsz) == ERROR_SUCCESS) && (val != 0);
+    val = 0; vsz = sizeof val;
+    g_accent_titles = (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"ColorPrevalence", RRF_RT_REG_DWORD, nullptr, &val, &vsz) == ERROR_SUCCESS) && (val != 0);
+
     kAccent = effective_accent();
+    apply_surface_palette();
     publish_accent(kAccent);
 }
 
