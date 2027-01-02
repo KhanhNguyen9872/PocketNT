@@ -1,6 +1,7 @@
 #include "start.hpp"
 
 #include "programs.hpp"
+#include "search.hpp"
 #include "texts.hpp"
 #include "taskbar.hpp"
 
@@ -239,9 +240,21 @@ static void paint_frame() {
 static void place() {
     if (!g_shown || !g_frame) return;
     const RECT work = ui::work_area();
-    const int side = (Canvas::from_right ? GetSystemMetrics(SM_CXSCREEN) - work.right : work.left) + px(12);  // that the taskbar begins at
-    const int x = taskbar::in_the_middle() ? std::max<int>(side, (work.left + work.right - g_frame->width) / 2) : side;
-    ui::slide_panel(*g_frame, g_window, x, taskbar::start_on_bar() ? work.bottom + px(12) : work.bottom, g_opened);
+    const taskbar::Side s = taskbar::side();
+    const int margin = taskbar::start_on_bar() ? 0 : px(12);
+    int x = 0, y = 0;
+    if (s == taskbar::Side::Bottom || s == taskbar::Side::Top) {
+        const int side = (Canvas::from_right ? GetSystemMetrics(SM_CXSCREEN) - work.right : work.left) + px(12);
+        x = taskbar::in_the_middle() ? std::max<int>(side, (work.left + work.right - g_frame->width) / 2) : side;
+        y = s == taskbar::Side::Top ? (work.top + margin) : (work.bottom - margin - g_frame->height);
+    } else if (s == taskbar::Side::Left) {
+        x = work.left + margin;
+        y = work.top + px(12);
+    } else {
+        x = std::max<int>(work.left + px(12), work.right - margin - g_frame->width);
+        y = work.top + px(12);
+    }
+    ui::slide_panel_to(*g_frame, g_window, x, y, static_cast<int>(s), g_opened);
 }
 
 static void draw() {
@@ -537,7 +550,12 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (!click) return 0;
             RECT power = power_button(), search = search_box();
             POINT p{x, y};
-            caret(PtInRect(&search, p));
+            if (PtInRect(&search, p)) {
+                hide();
+                search::open();
+                return 0;
+            }
+            caret(false);
             if (PtInRect(&power, p)) {
                 power_menu(w, Canvas::on_screen(w, {power.right, power.top}));
             } else if (int item = item_at(x, y); item >= 0) {
@@ -566,14 +584,16 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_CHAR:
-            if (wp == VK_BACK) {
-                if (!g_typed.empty()) g_typed.pop_back();
-            } else if (wp >= 32) {
-                g_typed += static_cast<wchar_t>(wp);
-            } else {
+            if (wp >= 32) {
+                const wchar_t first[2] = {static_cast<wchar_t>(wp), 0};
+                hide();
+                search::open(first);
                 return 0;
             }
-            typed_changed();
+            if (wp == VK_BACK && !g_typed.empty()) {
+                g_typed.pop_back();
+                typed_changed();
+            }
             return 0;
         case WM_CLOSE: hide(); return 0;
     }
