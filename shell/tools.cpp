@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -279,6 +280,61 @@ static HWND g_vhover_wnd = nullptr;
 static bool g_pad_drag_lock = false, g_pad_hold_fired = false, g_btn_down_left = false, g_btn_down_right = false;
 static bool g_tap1_pending = false, g_second_tap_pending = false, g_tap1_already_sent = false;
 static constexpr UINT_PTR kPadSlide = 2, kPadHover = 3, kPadHold = 4, kPadTop = 5, kPadTapFlush = 6, kPadDragLock = 7;
+static int g_vptr_hot_x = 1, g_vptr_hot_y = 1, g_vptr_sz = 32;
+static HCURSOR g_vptr_last_cur = nullptr;
+static DWORD g_vptr_last_frame_idx = ~0u;
+static bool g_vptr_last_pressed = false;
+static ULONGLONG g_vptr_last_draw = 0;
+
+using FnGetCursorFrameInfo = HCURSOR(WINAPI *)(HCURSOR, LPCWSTR, DWORD, LPDWORD, LPDWORD);
+
+static int cursor_target_px() {
+    DWORD base = 32, sz = sizeof base;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", L"CursorBaseSize", RRF_RT_REG_DWORD, nullptr, &base, &sz) == ERROR_SUCCESS) {
+        if (base >= 16 && base <= 256) return std::max(24, px(static_cast<int>(base)));
+    }
+    return std::max(24, px(32));
+}
+
+static bool render_live_windows_cursor(HDC dc, uint32_t *bits, int sz, bool pressed, HCURSOR cur, DWORD step, int &hot_x, int &hot_y) {
+    if (!cur || !bits || sz <= 0) return false;
+    ICONINFO ii{};
+    if (!GetIconInfo(cur, &ii)) return false;
+    int src_w = sz, src_h = sz;
+    if (ii.hbmColor) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmColor, sizeof bm, &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) src_w = bm.bmWidth, src_h = bm.bmHeight;
+    } else if (ii.hbmMask) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmMask, sizeof bm, &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) src_w = bm.bmWidth, src_h = std::max<int>(1, bm.bmHeight / 2);
+    }
+    hot_x = std::clamp<int>(static_cast<int>(ii.xHotspot) * sz / std::max(1, src_w), 0, sz - 1);
+    hot_y = std::clamp<int>(static_cast<int>(ii.yHotspot) * sz / std::max(1, src_h), 0, sz - 1);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+
+    std::memset(bits, 0, static_cast<size_t>(sz) * sz * 4);
+    const int draw_sz = pressed ? std::max(16, sz * 92 / 100) : sz;
+    if (!DrawIconEx(dc, 0, 0, cur, draw_sz, draw_sz, step, nullptr, DI_NORMAL)) return false;
+    GdiFlush();
+
+    bool any_pixel = false;
+    for (int i = 0; i < sz * sz; ++i) {
+        uint32_t p = bits[i];
+        uint32_t a = p >> 24;
+        if (a) {
+            any_pixel = true;
+            uint32_t r = ((p >> 16) & 0xFF) * a / 255;
+            uint32_t g = ((p >> 8) & 0xFF) * a / 255;
+            uint32_t b = (p & 0xFF) * a / 255;
+            bits[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        } else if (p & 0xFFFFFF) {
+            any_pixel = true;
+            bits[i] = 0xFF000000u | p;
+        }
+    }
+    return any_pixel;
+}
 
 static bool pt_in_poly(float x, float y, const float (*poly)[2], int n) {
     bool inside = false;
@@ -296,13 +352,38 @@ static float seg_dist(float x, float y, float ax, float ay, float bx, float by) 
     return std::hypot(x - px0, y - py0);
 }
 
-static void update_vptr(bool pressed = false) {
+static void update_vptr(bool pressed = false, bool force = true) {
     if (!g_vptr) return;
     if (!g_pad_shown) {
         ShowWindow(g_vptr, SW_HIDE);
         return;
     }
-    const int sz = std::max(24, px(28));
+
+    static FnGetCursorFrameInfo fn_frame = reinterpret_cast<FnGetCursorFrameInfo>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorFrameInfo"));
+
+    CURSORINFO ci{sizeof ci};
+    HCURSOR live_cur = (GetCursorInfo(&ci) && ci.hCursor) ? ci.hCursor : LoadCursorW(nullptr, IDC_ARROW);
+    DWORD frame_step = 0;
+    if (live_cur && fn_frame) {
+        DWORD rate = 0, steps = 1;
+        fn_frame(live_cur, nullptr, 0, &rate, &steps);
+        if (steps > 1) {
+            const DWORD jif = rate ? rate : 3;
+            const ULONGLONG step_ms = std::max<ULONGLONG>(16, static_cast<ULONGLONG>(jif) * 1000 / 60);
+            frame_step = static_cast<DWORD>((GetTickCount64() / step_ms) % steps);
+        }
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (!force && live_cur == g_vptr_last_cur && frame_step == g_vptr_last_frame_idx &&
+        pressed == g_vptr_last_pressed && now - g_vptr_last_draw < 500) {
+        SetWindowPos(g_vptr, HWND_TOPMOST, g_vcur.x - g_vptr_hot_x, g_vcur.y - g_vptr_hot_y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return;
+    }
+
+    const int sz = cursor_target_px();
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof bi.bmiHeader;
     bi.bmiHeader.biWidth = sz;
@@ -313,8 +394,11 @@ static void update_vptr(bool pressed = false) {
     HDC dc = CreateCompatibleDC(nullptr);
     HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void **>(&bits), nullptr, 0);
     HGDIOBJ old = SelectObject(dc, bmp);
-    if (bits) {
-        // Classic Windows 11 pointer silhouette with tip at (1, 1), crisp dark border and subtle shadow.
+
+    int hot_x = 1, hot_y = 1;
+    bool drawn = render_live_windows_cursor(dc, bits, sz, pressed, live_cur, frame_step, hot_x, hot_y);
+    if (!drawn && bits) {
+        // Fallback silhouette if the active cursor has no bitmap pixels.
         static constexpr float kArrow[7][2] = {
             {0.05f, 0.04f}, {0.05f, 0.78f}, {0.22f, 0.62f}, {0.35f, 0.91f},
             {0.46f, 0.86f}, {0.33f, 0.57f}, {0.58f, 0.57f},
@@ -340,14 +424,25 @@ static void update_vptr(bool pressed = false) {
                     const uint32_t c = static_cast<uint32_t>(18.0f * a + 0.5f);
                     bits[y * sz + x] = (aa << 24) | (c << 16) | (c << 8) | c;
                 } else if (pt_in_poly(fx - 1.5f, fy - 1.8f, poly, 7)) {
-                    bits[y * sz + x] = 0x38000000u;  // soft drop shadow
+                    bits[y * sz + x] = 0x38000000u;
                 } else {
                     bits[y * sz + x] = 0;
                 }
             }
         }
+        hot_x = 1;
+        hot_y = 1;
     }
-    POINT dst{std::max<int>(0, g_vcur.x - 1), std::max<int>(0, g_vcur.y - 1)}, src{0, 0};
+
+    g_vptr_hot_x = hot_x;
+    g_vptr_hot_y = hot_y;
+    g_vptr_sz = sz;
+    g_vptr_last_cur = live_cur;
+    g_vptr_last_frame_idx = frame_step;
+    g_vptr_last_pressed = pressed;
+    g_vptr_last_draw = now;
+
+    POINT dst{g_vcur.x - g_vptr_hot_x, g_vcur.y - g_vptr_hot_y}, src{0, 0};
     SIZE size{sz, sz};
     BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(g_vptr, nullptr, &dst, &size, dc, &src, 0, &bf, ULW_ALPHA);
@@ -359,8 +454,7 @@ static void update_vptr(bool pressed = false) {
 
 static void move_vptr() {
     if (!g_vptr || !g_pad_shown) return;
-    SetWindowPos(g_vptr, HWND_TOPMOST, std::max<int>(0, g_vcur.x - 1), std::max<int>(0, g_vcur.y - 1), 0, 0,
-                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    update_vptr(g_vptr_last_pressed, false);
 }
 
 static int pad_w() { return px(308); }
@@ -552,8 +646,8 @@ void toggle_touchpad() {
     draw_pad();
     ShowWindow(g_pad, SW_SHOWNOACTIVATE);
     SetTimer(g_pad, kPadSlide, ui::kSlideTick, nullptr);
-    SetTimer(g_pad, kPadTop, 120, nullptr);
-    update_vptr(false);
+    SetTimer(g_pad, kPadTop, 50, nullptr);
+    update_vptr(false, true);
     taskbar::changed();
 }
 
