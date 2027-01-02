@@ -50,6 +50,16 @@ final class PanelView extends View {
     private final Paint paint = new Paint();
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint padPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint touchPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final int TRAIL_MAX = 20;
+    private static final long TRAIL_LIFE_MS = 175, RIPPLE_LIFE_MS = 150, HOLD_DELAY_MS = 120, HOLD_FLASH_MS = 150;
+    private final float[] trailX = new float[TRAIL_MAX], trailY = new float[TRAIL_MAX];
+    private final long[] trailT = new long[TRAIL_MAX];
+    private final RectF holdBox = new RectF();
+    private int trailCount;
+    private float rippleX, rippleY, holdX, holdY;
+    private long rippleStart, holdStart, holdDoneAt;
+    private boolean holdActive;
     private boolean smoothWhenZoomed = true;
     private boolean externalTouchpad;
     private boolean savedMouseBeforeExternal;
@@ -319,7 +329,131 @@ final class PanelView extends View {
         if (link != null) link.drawDirect(canvas, dst.left, dst.top, dst.width() / b.getWidth(), dst.height() / b.getHeight(), paint);
         if (!composing.isEmpty() && typed == null) drawComposing(canvas, scale);
         if (ownPointer() && (!pointerHidden || hasPointerCapture())) drawCursor(canvas);
+        drawTouchFeedback(canvas);
         tellPointer();
+    }
+
+    private void addTrailPoint(float x, float y, long now) {
+        if (trailCount > 0) {
+            float dx = x - trailX[trailCount - 1], dy = y - trailY[trailCount - 1];
+            if (dx * dx + dy * dy < dp(2.5f) * dp(2.5f)) return;
+        }
+        if (trailCount == TRAIL_MAX) {
+            System.arraycopy(trailX, 1, trailX, 0, TRAIL_MAX - 1);
+            System.arraycopy(trailY, 1, trailY, 0, TRAIL_MAX - 1);
+            System.arraycopy(trailT, 1, trailT, 0, TRAIL_MAX - 1);
+            trailCount--;
+        }
+        trailX[trailCount] = x;
+        trailY[trailCount] = y;
+        trailT[trailCount] = now;
+        trailCount++;
+    }
+
+    private void drawTouchFeedback(Canvas canvas) {
+        long now = SystemClock.uptimeMillis();
+        boolean more = false;
+
+        // 1. Subtle neutral touch dot (fades quickly)
+        if (rippleStart > 0) {
+            long age = now - rippleStart;
+            if (age < RIPPLE_LIFE_MS) {
+                float t = age / (float) RIPPLE_LIFE_MS;
+                float ease = 1f - (1f - t) * (1f - t);
+                float r = dp(5.5f) + dp(4.0f) * ease;
+                int fillAlpha = (int) (36 * (1f - t));
+                int strokeAlpha = (int) (85 * (1f - t));
+                touchPaint.setStyle(Paint.Style.FILL);
+                touchPaint.setColor((fillAlpha << 24) | 0xFFFFFF);
+                canvas.drawCircle(rippleX, rippleY, r, touchPaint);
+                touchPaint.setStyle(Paint.Style.STROKE);
+                touchPaint.setStrokeWidth(dp(1.0f));
+                touchPaint.setColor((strokeAlpha << 24) | 0xE0E0E0);
+                canvas.drawCircle(rippleX, rippleY, r, touchPaint);
+                more = true;
+            } else {
+                rippleStart = 0;
+            }
+        }
+
+        // 2. Minimal translucent swipe trail (neutral frosted white, thin tapered stroke)
+        if (trailCount > 0) {
+            int keep = 0;
+            while (keep < trailCount && now - trailT[keep] >= TRAIL_LIFE_MS) keep++;
+            if (keep > 0) {
+                trailCount -= keep;
+                if (trailCount > 0) {
+                    System.arraycopy(trailX, keep, trailX, 0, trailCount);
+                    System.arraycopy(trailY, keep, trailY, 0, trailCount);
+                    System.arraycopy(trailT, keep, trailT, 0, trailCount);
+                }
+            }
+            if (trailCount >= 2) {
+                touchPaint.setStyle(Paint.Style.STROKE);
+                touchPaint.setStrokeCap(Paint.Cap.ROUND);
+                for (int i = 1; i < trailCount; i++) {
+                    float life = 1f - (now - trailT[i]) / (float) TRAIL_LIFE_MS;
+                    if (life <= 0f) continue;
+                    float pos = i / (float) (trailCount - 1);
+                    float w = dp(1.4f) + dp(3.0f) * pos * life;
+                    int darkA = (int) (26 * life * pos);
+                    int lightA = (int) (82 * life * (0.25f + 0.75f * pos));
+                    touchPaint.setStrokeWidth(w + dp(1.2f));
+                    touchPaint.setColor((darkA << 24));
+                    canvas.drawLine(trailX[i - 1], trailY[i - 1], trailX[i], trailY[i], touchPaint);
+                    touchPaint.setStrokeWidth(w);
+                    touchPaint.setColor((lightA << 24) | 0xFFFFFF);
+                    canvas.drawLine(trailX[i - 1], trailY[i - 1], trailX[i], trailY[i], touchPaint);
+                }
+                more = true;
+            } else if (trailCount == 1) {
+                more = true;
+            }
+        }
+
+        // 3. Translucent frosted square for press-and-hold (right-click)
+        long lpTimeout = Math.max(250L, ViewConfiguration.getLongPressTimeout());
+        if (holdActive && holdStart > 0) {
+            long held = now - holdStart;
+            if (held >= HOLD_DELAY_MS) {
+                float p = Math.min(1f, (held - HOLD_DELAY_MS) / (float) Math.max(1L, lpTimeout - HOLD_DELAY_MS));
+                float ease = 1f - (1f - p) * (1f - p);
+                float half = dp(12) + dp(10) * ease;
+                float corner = dp(4);
+                holdBox.set(holdX - half, holdY - half, holdX + half, holdY + half);
+                touchPaint.setStyle(Paint.Style.FILL);
+                touchPaint.setColor((((int) (22 * ease)) << 24) | 0xFFFFFF);
+                canvas.drawRoundRect(holdBox, corner, corner, touchPaint);
+                touchPaint.setStyle(Paint.Style.STROKE);
+                touchPaint.setStrokeWidth(dp(2.0f));
+                touchPaint.setColor((((int) (42 * ease)) << 24));
+                canvas.drawRoundRect(holdBox, corner, corner, touchPaint);
+                touchPaint.setStrokeWidth(dp(1.2f));
+                touchPaint.setColor((((int) (48 + 92 * ease)) << 24) | 0xFFFFFF);
+                canvas.drawRoundRect(holdBox, corner, corner, touchPaint);
+            }
+            more = true;
+        } else if (holdDoneAt > 0) {
+            long age = now - holdDoneAt;
+            if (age < HOLD_FLASH_MS) {
+                float t = age / (float) HOLD_FLASH_MS;
+                float half = dp(22) - dp(6) * t;
+                float corner = dp(4);
+                holdBox.set(holdX - half, holdY - half, holdX + half, holdY + half);
+                touchPaint.setStyle(Paint.Style.FILL);
+                touchPaint.setColor((((int) (24 * (1f - t))) << 24) | 0xFFFFFF);
+                canvas.drawRoundRect(holdBox, corner, corner, touchPaint);
+                touchPaint.setStyle(Paint.Style.STROKE);
+                touchPaint.setStrokeWidth(dp(1.2f));
+                touchPaint.setColor((((int) (130 * (1f - t))) << 24) | 0xFFFFFF);
+                canvas.drawRoundRect(holdBox, corner, corner, touchPaint);
+                more = true;
+            } else {
+                holdDoneAt = 0;
+            }
+        }
+
+        if (more) postInvalidateOnAnimation();
     }
 
     private boolean splitTouchpad, lightPad;
@@ -553,6 +687,9 @@ final class PanelView extends View {
     private void onLongPress() {
         if (doing != Doing.WAITING) return;
         doing = Doing.HELD;
+        holdActive = false;
+        holdDoneAt = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
     }
 
@@ -643,11 +780,21 @@ final class PanelView extends View {
                 speed.addMovement(e);
                 downX = atX = x;
                 downY = atY = y;
+                downTime = SystemClock.uptimeMillis();
+                rippleX = holdX = x;
+                rippleY = holdY = y;
+                rippleStart = holdStart = downTime;
+                holdActive = true;
+                holdDoneAt = 0;
+                trailCount = 0;
+                addTrailPoint(x, y, downTime);
+                postInvalidateOnAnimation();
                 doing = Doing.WAITING;
                 press(x, y, 0);  // what is there says what a finger does
                 postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                 return true;
             case MotionEvent.ACTION_POINTER_DOWN:
+                holdActive = false;
                 removeCallbacks(longPress);
                 removeCallbacks(decide);
                 if (doing == Doing.DRAGGING) press(atX, atY, 0);
@@ -660,9 +807,13 @@ final class PanelView extends View {
             case MotionEvent.ACTION_MOVE:
                 speed.addMovement(e);
                 if (e.getPointerCount() > 1) {
+                    holdActive = false;
                     twoFingers(e);
                     return true;
                 }
+                if (holdActive && Math.hypot(x - downX, y - downY) > slop) holdActive = false;
+                addTrailPoint(x, y, SystemClock.uptimeMillis());
+                postInvalidateOnAnimation();
                 switch (doing) {
                     case WAITING:
                         atX = x;
@@ -700,6 +851,7 @@ final class PanelView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                holdActive = false;
                 removeCallbacks(longPress);
                 removeCallbacks(decide);
                 switch (doing) {
@@ -725,6 +877,7 @@ final class PanelView extends View {
                 doing = Doing.NOTHING;
                 return true;
             case MotionEvent.ACTION_CANCEL:
+                holdActive = false;
                 removeCallbacks(longPress);
                 removeCallbacks(decide);
                 if (doing == Doing.DRAGGING) press(atX, atY, 0);
@@ -1252,9 +1405,11 @@ final class PanelView extends View {
     private int mThreeMax;
     private long mTwoDownTime, mThreeDownTime;
     private float mDownX, mDownY, mLastX, mLastY, mSpan, mSpan0;
-    private boolean mMoved, mDragHeld, mVbSideways;
-    private final Runnable mLongPress = this::onMouseLongPress;
-    private final Runnable mTwoLongPress = this::onMouseTwoLongPress;
+    private boolean mMoved, mDragHeld, mVbSideways, mSecondTapPending, mTap1Pending, mTap1AlreadySent;
+    private long mLastTapTime;
+    private float mLastTapX, mLastTapY;
+    private final Runnable mPendingClick = this::flushPendingClick;
+    private final Runnable mDragHoldLock = this::engageDragHoldLock;
     private final Runnable unpulse = this::invalidate;
     private Runnable mouseModeChanged = () -> { };
 
@@ -1277,12 +1432,16 @@ final class PanelView extends View {
         if (persist) getContext().getSharedPreferences("app", Context.MODE_PRIVATE).edit().putBoolean("mouse mode", on).apply();
         removeCallbacks(longPress);
         removeCallbacks(decide);
-        removeCallbacks(mLongPress);
-        removeCallbacks(mTwoLongPress);
+        removeCallbacks(mPendingClick);
+        removeCallbacks(mDragHoldLock);
         resetMultiGesture();
         fling.forceFinished(true);
         doing = Doing.NOTHING;
         mDoing = M_NONE;
+        mLastTapTime = 0;
+        mSecondTapPending = false;
+        mTap1Pending = false;
+        mTap1AlreadySent = false;
         mouseTouching = false;
         if (on) {
             hardwarePointer = false;
@@ -1505,11 +1664,30 @@ final class PanelView extends View {
         scroll(0, -dy);
     }
 
+    private void flushPendingClick() {
+        if (!mTap1Pending) return;
+        mTap1Pending = false;
+        clickAtCursor(MB_LEFT);
+    }
+
+    private void engageDragHoldLock() {
+        if (mDoing != M_ONE || !mSecondTapPending || mDragHeld) return;
+        mSecondTapPending = false;
+        mTap1AlreadySent = false;
+        mDragHeld = true;
+        virtualButtons |= MB_LEFT;
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        sendCursor();
+        invalidate();
+    }
+
     private void releaseVirtualMouse() {
-        removeCallbacks(mLongPress);
-        removeCallbacks(mTwoLongPress);
-        removeCallbacks(clickAfterAll);
-        awayAt = 0;
+        removeCallbacks(mPendingClick);
+        removeCallbacks(mDragHoldLock);
+        mLastTapTime = 0;
+        mSecondTapPending = false;
+        mTap1Pending = false;
+        mTap1AlreadySent = false;
         if (virtualButtons != 0) {
             virtualButtons = 0;
             if (link != null && cursorX >= 0 && cursorY >= 0) {
@@ -1524,26 +1702,6 @@ final class PanelView extends View {
         invalidate();
     }
 
-    private void onMouseLongPress() {
-        if (mDoing != M_ONE || mMoved || mDragHeld) return;
-        mDragHeld = true;
-        virtualButtons |= MB_LEFT;
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-        sendCursor();
-        invalidate();
-    }
-
-    /** Holding two fingers briefly in pointer mode engages left-button drag for moving windows or files. */
-    private void onMouseTwoLongPress() {
-        if (mDoing != M_TWO || mMoved || mDragHeld) return;
-        mDragHeld = true;
-        mDoing = M_TWO_DRAG;
-        virtualButtons |= MB_LEFT;
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-        sendCursor();
-        invalidate();
-    }
-
     private void releaseDrag() {
         if (mDragHeld && (virtualButtons & MB_LEFT) != 0) {
             virtualButtons &= ~MB_LEFT;
@@ -1551,21 +1709,23 @@ final class PanelView extends View {
             invalidate();
         }
         mDragHeld = false;
+        mSecondTapPending = false;
+        mTap1AlreadySent = false;
     }
 
-    /** A finger on the desktop with the mouse on: a trackpad for the pointer. */
+    /** A finger on the desktop with the mouse on: a Windows Precision Touchpad for the pointer. */
     private boolean onTouchMouse(MotionEvent e) {
         if (link == null) return true;
-        if (externalTouchpad && multiActive) {
+        if (multiActive) {
             int act = e.getActionMasked();
-            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            if (externalTouchpad && (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL)) {
                 padTouching = false;
                 invalidate();
             }
             return onMultiGesture(e);
         }
         switch (e.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_DOWN: {
                 requestFocus();
                 touched.run();
                 fling.forceFinished(true);
@@ -1574,26 +1734,52 @@ final class PanelView extends View {
                 mouseTouching = true;
                 mouseSpeed = 0;
                 mouseMoveAt = 0;
-                mDownX = mLastX = e.getX();
-                mDownY = mLastY = e.getY();
+                float x = e.getX(), y = e.getY();
+                mDownX = mLastX = x;
+                mDownY = mLastY = y;
                 if (externalTouchpad) {
                     padTouching = true;
-                    padRippleX = e.getX();
-                    padRippleY = e.getY();
+                    padRippleX = x;
+                    padRippleY = y;
                 }
                 mMoved = false;
                 mDragHeld = false;
+                mSecondTapPending = false;
+                mTap1AlreadySent = false;
                 mDoing = M_ONE;
+                removeCallbacks(mDragHoldLock);
+                // Windows Precision Touchpad: Tap 1's click is deferred briefly (240ms) while the double-tap
+                // window stays open (450ms) so even slow tap-tap-and-hold cleanly latches left-button drag,
+                // whereas a quick tap-tap without hold fires a normal double-click.
+                long now = e.getEventTime();
+                if (mLastTapTime != 0 && now - mLastTapTime <= 450 && Math.hypot(x - mLastTapX, y - mLastTapY) < dp(72)) {
+                    removeCallbacks(mPendingClick);
+                    mTap1AlreadySent = !mTap1Pending;
+                    mTap1Pending = false;
+                    mLastTapTime = 0;
+                    mSecondTapPending = true;
+                    postDelayed(mDragHoldLock, 160);
+                } else {
+                    if (mTap1Pending) {
+                        removeCallbacks(mPendingClick);
+                        flushPendingClick();
+                    }
+                    mLastTapTime = 0;
+                }
                 sendCursor();
-                postDelayed(mLongPress, 480);
                 invalidate();
                 return true;
+            }
             case MotionEvent.ACTION_POINTER_DOWN:
-                removeCallbacks(mLongPress);
-                removeCallbacks(mTwoLongPress);
+                removeCallbacks(mPendingClick);
+                removeCallbacks(mDragHoldLock);
+                mLastTapTime = 0;
+                mSecondTapPending = false;
+                mTap1Pending = false;
+                mTap1AlreadySent = false;
                 if (e.getPointerCount() >= 3) {
                     if (mDragHeld) releaseDrag();
-                    if (externalTouchpad) {
+                    if (externalTouchpad || zoom <= 1.01f) {
                         mDoing = M_NONE;
                         mouseTouching = false;
                         startMultiGesture(e);
@@ -1611,7 +1797,7 @@ final class PanelView extends View {
                     mDoing = M_PAN;
                     return true;
                 }
-                if (mDoing == M_SCROLL || mDoing == M_TWO_DRAG) {
+                if (mDoing == M_SCROLL) {
                     mSpan = mSpan0 = spanOf(e);
                     mLastX = averageAll(e, true);
                     mLastY = averageAll(e, false);
@@ -1624,7 +1810,6 @@ final class PanelView extends View {
                 mTwoDownTime = e.getEventTime();
                 mMoved = false;
                 mDoing = M_TWO;
-                postDelayed(mTwoLongPress, 320);
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (externalTouchpad) {
@@ -1633,16 +1818,6 @@ final class PanelView extends View {
                 }
                 if (mDoing == M_PAN || e.getPointerCount() >= 3) {
                     panMouse(e);
-                    return true;
-                }
-                if (mDoing == M_TWO_DRAG) {
-                    float x = e.getPointerCount() > 1 ? averageAll(e, true) : e.getX();
-                    float y = e.getPointerCount() > 1 ? averageAll(e, false) : e.getY();
-                    float dx = x - mLastX, dy = y - mLastY;
-                    if (dx != 0 || dy != 0) moveCursorBy(dx, dy);
-                    mLastX = x;
-                    mLastY = y;
-                    if (externalTouchpad) invalidate();
                     return true;
                 }
                 if (e.getPointerCount() > 1) {
@@ -1661,12 +1836,17 @@ final class PanelView extends View {
                 if (mDoing == M_ONE) {
                     float x = e.getX(), y = e.getY();
                     float dx = x - mLastX, dy = y - mLastY;
-                    if (!mMoved && Math.hypot(x - mDownX, y - mDownY) > dp(3)) {
+                    float thresh = mDragHeld ? dp(1.5f) : dp(3);
+                    if (!mMoved && Math.hypot(x - mDownX, y - mDownY) > thresh) {
                         mMoved = true;
-                        removeCallbacks(mLongPress);
-                        if (awayAt != 0) {  // a tap still waits: it is for where the pointer was
-                            removeCallbacks(clickAfterAll);
-                            clickAfterAll.run();
+                        if (mSecondTapPending) {
+                            // Tap 2 started sliding: engage pure left-button drag immediately (no double-click!).
+                            removeCallbacks(mDragHoldLock);
+                            mSecondTapPending = false;
+                            mTap1AlreadySent = false;
+                            mDragHeld = true;
+                            virtualButtons |= MB_LEFT;
+                            sendCursor();
                         }
                         dx = x - mDownX;
                         dy = y - mDownY;
@@ -1678,10 +1858,9 @@ final class PanelView extends View {
                 if (externalTouchpad) invalidate();
                 return true;
             case MotionEvent.ACTION_POINTER_UP:
-                removeCallbacks(mTwoLongPress);
                 if (mDoing == M_TWO && !mMoved && e.getPointerCount() == 2 && e.getEventTime() - mTwoDownTime < 350)
                     clickAtCursor(MB_RIGHT);
-                if ((mDoing == M_SCROLL || mDoing == M_TWO_DRAG) && e.getPointerCount() == 2) {
+                if (mDoing == M_SCROLL && e.getPointerCount() == 2) {
                     int keep = e.getActionIndex() == 0 ? 1 : 0;
                     mLastX = e.getX(keep);
                     mLastY = e.getY(keep);
@@ -1704,17 +1883,38 @@ final class PanelView extends View {
                 mDoing = M_DONE;
                 return true;
             case MotionEvent.ACTION_UP:
-                removeCallbacks(mLongPress);
-                removeCallbacks(mTwoLongPress);
+                removeCallbacks(mDragHoldLock);
                 if (mDoing == M_ONE) {
-                    if (mMoved || mDragHeld) releaseDrag();
-                    else tapMouse(e.getX(), e.getY(), e.getEventTime());
+                    if (mDragHeld) {
+                        releaseDrag();
+                    } else if (mSecondTapPending) {
+                        // Tap 2 lifted quickly without holding or dragging -> clean Windows double-click!
+                        boolean sent1 = mTap1AlreadySent;
+                        mSecondTapPending = false;
+                        mTap1AlreadySent = false;
+                        if (!sent1) clickAtCursor(MB_LEFT);
+                        clickAtCursor(MB_LEFT);
+                    } else if (!mMoved) {
+                        // Single tap -> defer briefly so quick tap-tap-and-hold never triggers double-click,
+                        // while keeping mLastTapTime alive for slower tap-tap-and-hold.
+                        if (e.getEventTime() - e.getDownTime() <= 400) {
+                            mLastTapTime = e.getEventTime();
+                            mLastTapX = e.getX();
+                            mLastTapY = e.getY();
+                            mTap1Pending = true;
+                            postDelayed(mPendingClick, 240);
+                        } else {
+                            mLastTapTime = 0;
+                        }
+                    }
                 } else if (mDragHeld) {
                     releaseDrag();
                 }
                 mDoing = M_NONE;
                 mThreeMax = 0;
                 mDragHeld = false;
+                mSecondTapPending = false;
+                mTap1AlreadySent = false;
                 mouseTouching = false;
                 if (externalTouchpad) {
                     padTouching = false;
@@ -1722,9 +1922,13 @@ final class PanelView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                removeCallbacks(mLongPress);
-                removeCallbacks(mTwoLongPress);
+                removeCallbacks(mPendingClick);
+                removeCallbacks(mDragHoldLock);
                 releaseDrag();
+                mLastTapTime = 0;
+                mSecondTapPending = false;
+                mTap1Pending = false;
+                mTap1AlreadySent = false;
                 mDoing = M_NONE;
                 mThreeMax = 0;
                 mDragHeld = false;
@@ -1739,49 +1943,6 @@ final class PanelView extends View {
         }
     }
 
-    // Two taps away from a pointer that has been left alone open what is under the finger. Its first tap waits for the second, so that
-    // nothing is clicked at the pointer; right after the pointer was moved, taps are for what it points at.
-    private float awayX, awayY;
-    private long awayAt;
-    private final Runnable clickAfterAll = () -> {
-        awayAt = 0;
-        clickAtCursor(MB_LEFT);
-    };
-
-    private void tapMouse(float x, float y, long now) {
-        if (externalTouchpad) {
-            clickAtCursor(MB_LEFT);
-            return;
-        }
-        if (awayAt != 0 && Math.hypot(x - awayX, y - awayY) < dp(40)) {
-            awayAt = 0;
-            removeCallbacks(clickAfterAll);
-            cursorX = toDesktopX(x);
-            cursorY = toDesktopY(y);
-            clampCursor();
-            cursorMovedAt = SystemClock.uptimeMillis();
-            sendCursor();
-            clickAtCursor(MB_LEFT);
-            clickAtCursor(MB_LEFT);
-            return;
-        }
-        awayAt = 0;
-        Bitmap b = shown;
-        boolean away = false;
-        if (b != null && dst.width() > 0 && SystemClock.uptimeMillis() - cursorMovedAt > 2000) {
-            float atX = dst.left + cursorX * dst.width() / b.getWidth(), atY = dst.top + cursorY * dst.height() / b.getHeight();
-            away = Math.hypot(x - atX, y - atY) > dp(64);
-        }
-        if (!away) {
-            clickAtCursor(MB_LEFT);
-            return;
-        }
-        awayX = x;
-        awayY = y;
-        awayAt = now;
-        postDelayed(clickAfterAll, 300);
-    }
-
     /** Two fingers: apart they zoom the desktop in the view, together they turn the wheel. */
     private void twoFingersMouse(MotionEvent e) {
         float x = averageAll(e, true), y = averageAll(e, false), now = spanOf(e);
@@ -1789,7 +1950,6 @@ final class PanelView extends View {
             float spread = Math.abs(now - mSpan0);
             float travel = (float) Math.hypot(x - mDownX, y - mDownY);
             if (Math.max(spread, travel) < dp(12)) return;
-            removeCallbacks(mTwoLongPress);
             mMoved = true;
             if (!zoomable && travel < dp(12)) return;
             if (!externalTouchpad && zoomable && spread >= travel * 0.7f && spread >= dp(10)) {
