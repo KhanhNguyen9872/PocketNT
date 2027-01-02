@@ -31,6 +31,11 @@ static int g_scroll = 0, g_content_h = 0;
 static bool g_dragging = false, g_sb_drag = false, g_sb_hover = false;
 static int g_drag_y = 0, g_drag_scroll = 0, g_sb_grab_y = 0;
 
+static std::unique_ptr<Canvas> g_frame, g_body, g_thumb;
+static int g_thumb_w = 0, g_thumb_h = 0;
+static bool g_thumb_dirty = true;
+static bool g_layout_dirty = true;
+
 static constexpr wchar_t kRecentAccentsVal[] = L"RecentAccents";
 static std::vector<COLORREF> g_recent_accents;
 
@@ -326,6 +331,16 @@ static Layout compute_layout() {
     return l;
 }
 
+static Layout g_layout;
+
+static const Layout &current_layout() {
+    if (g_layout_dirty || g_layout.w <= 0) {
+        g_layout = compute_layout();
+        g_layout_dirty = false;
+    }
+    return g_layout;
+}
+
 static RECT sb_thumb(const Layout &l) {
     const int vh = l.view.bottom - l.view.top;
     if (l.content_h <= vh || vh <= 0) return {};
@@ -378,9 +393,14 @@ static void draw_preview_banner(Canvas &c, RECT outer) {
     const int sw = scr.right - scr.left, sh = scr.bottom - scr.top;
     if (sw <= 4 || sh <= 4) return;
 
-    if (Canvas *thumb = wallpaper::thumbnail(sw, sh)) {
-        c.picture(*thumb, scr.left, scr.top);
-        delete thumb;
+    if (g_thumb_dirty || !g_thumb || g_thumb_w != sw || g_thumb_h != sh) {
+        g_thumb.reset(wallpaper::thumbnail(sw, sh));
+        g_thumb_w = sw;
+        g_thumb_h = sh;
+        g_thumb_dirty = false;
+    }
+    if (g_thumb) {
+        c.picture(*g_thumb, scr.left, scr.top);
     } else {
         c.fill(scr, wallpaper::solid_color());
     }
@@ -419,8 +439,9 @@ static void draw_preview_banner(Canvas &c, RECT outer) {
 
 static void draw() {
     if (!g_shown || !g_window) return;
-    const Layout l = compute_layout();
-    Canvas c(l.w, l.h);
+    const Layout &l = current_layout();
+    if (!g_frame || g_frame->width != l.w || g_frame->height != l.h) g_frame = std::make_unique<Canvas>(l.w, l.h);
+    Canvas &c = *g_frame;
     c.fill({0, 0, l.w, l.h}, ui::kPanel);
 
     auto find_rect = [&](int id) -> RECT {
@@ -452,9 +473,10 @@ static void draw() {
     c.symbol(0xE711, xr, ui::kText, 11);
     c.fill({0, px(48), l.w, px(49)}, ui::kBorder);
 
-    // Scrollable body canvas
+    // Scrollable body canvas (reused across hover/scroll frames)
     const int vw = l.view.right - l.view.left, vh = l.view.bottom - l.view.top;
-    Canvas body(vw, vh);
+    if (!g_body || g_body->width != vw || g_body->height != vh) g_body = std::make_unique<Canvas>(vw, vh);
+    Canvas &body = *g_body;
     body.fill({0, 0, vw, vh}, ui::kPanel);
 
     auto shifted = [&](RECT r) {
@@ -697,11 +719,11 @@ static int hit_at(const Layout &l, POINT p) {
 static void click_hit(int id) {
     if (id == kClose) return hide();
     if (id == kTabColors) {
-        if (g_tab != 0) { g_tab = 0; g_scroll = 0; draw(); }
+        if (g_tab != 0) { g_tab = 0; g_scroll = 0; g_layout_dirty = true; draw(); }
         return;
     }
     if (id == kTabBackground) {
-        if (g_tab != 1) { g_tab = 1; g_scroll = 0; draw(); }
+        if (g_tab != 1) { g_tab = 1; g_scroll = 0; g_layout_dirty = true; draw(); }
         return;
     }
     if (id == kThemeDark || id == kThemeLight) {
@@ -766,36 +788,46 @@ static void click_hit(int id) {
     }
     if (id == kModePicture) {
         wallpaper::set_picture(nullptr);
+        g_layout_dirty = true;
+        g_thumb_dirty = true;
         return draw();
     }
     if (id == kModeSolid) {
         wallpaper::set_solid(wallpaper::solid_color());
+        g_layout_dirty = true;
+        g_thumb_dirty = true;
         return draw();
     }
     if (id == kModeSlideshow) {
         wallpaper::set_slideshow(nullptr, wallpaper::slideshow_minutes());
+        g_layout_dirty = true;
+        g_thumb_dirty = true;
         return draw();
     }
     if (id == kPickPicture) {
         hide();
         if (std::wstring p = pick_picture_file(); !p.empty()) wallpaper::set_picture(p.c_str());
+        g_thumb_dirty = true;
         show();
         return;
     }
     if (id == kPickFolder) {
         hide();
         if (std::wstring f = pick_folder(); !f.empty()) wallpaper::set_slideshow(f.c_str(), wallpaper::slideshow_minutes());
+        g_thumb_dirty = true;
         show();
         return;
     }
     if (id == kNextSlide) {
         wallpaper::next_slide();
+        g_thumb_dirty = true;
         return draw();
     }
     if (id == kCustomSolidBtn) {
         hide();
         if (COLORREF picked = pick_custom_color_dialog(wallpaper::solid_color()); picked != CLR_INVALID)
             wallpaper::set_solid(picked);
+        g_thumb_dirty = true;
         show();
         return;
     }
@@ -805,6 +837,7 @@ static void click_hit(int id) {
     }
     if (id >= kSolidBase && id < kSolidBase + 24) {
         wallpaper::set_solid(kSolidSwatches[id - kSolidBase]);
+        g_thumb_dirty = true;
         return draw();
     }
 }
@@ -819,14 +852,17 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_ESCAPE) hide();
             return 0;
         case WM_MOUSEWHEEL: {
-            const Layout l = compute_layout();
+            const Layout &l = current_layout();
             const int vh = l.view.bottom - l.view.top;
-            g_scroll = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(44) / WHEEL_DELTA, 0, std::max(0, l.content_h - vh));
-            draw();
+            const int next = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(44) / WHEEL_DELTA, 0, std::max(0, l.content_h - vh));
+            if (next != g_scroll) {
+                g_scroll = next;
+                draw();
+            }
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            const Layout l = compute_layout();
+            const Layout &l = current_layout();
             const int vh = l.view.bottom - l.view.top;
             if (l.content_h > vh && PtInRect(&l.sb_track, p)) {
                 const RECT th = sb_thumb(l);
@@ -854,20 +890,26 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE: {
-            const Layout l = compute_layout();
+            const Layout &l = current_layout();
             const int vh = l.view.bottom - l.view.top;
             if (g_sb_drag) {
                 const RECT th = sb_thumb(l);
                 const int len = th.bottom - th.top;
                 const int span = std::max(1, vh - len);
                 int clamped = std::clamp<int>(p.y - g_sb_grab_y - l.view.top, 0, span);
-                g_scroll = clamped * (l.content_h - vh) / span;
-                draw();
+                int next = clamped * (l.content_h - vh) / span;
+                if (next != g_scroll) {
+                    g_scroll = next;
+                    draw();
+                }
                 return 0;
             }
             if (g_dragging && std::abs(p.y - g_drag_y) > px(6)) {
-                g_scroll = std::clamp<int>(g_drag_scroll - (p.y - g_drag_y), 0, std::max(0, l.content_h - vh));
-                draw();
+                int next = std::clamp<int>(g_drag_scroll - (p.y - g_drag_y), 0, std::max(0, l.content_h - vh));
+                if (next != g_scroll) {
+                    g_scroll = next;
+                    draw();
+                }
                 return 0;
             }
             const bool hsb = l.content_h > vh && PtInRect(&l.sb_track, p);
@@ -901,7 +943,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 ReleaseCapture();
             }
             if (moved) return 0;
-            const Layout l = compute_layout();
+            const Layout &l = current_layout();
             if (int id = hit_at(l, p); id >= 0) click_hit(id);
             return 0;
         }
@@ -920,6 +962,8 @@ void show() {
     load_recent_accents();
     g_shown = true;
     g_hover = -1;
+    g_layout_dirty = true;
+    g_thumb_dirty = true;
     draw();
     ShowWindow(g_window, SW_SHOW);
     SetForegroundWindow(g_window);
@@ -933,11 +977,18 @@ void hide() {
     g_sb_drag = false;
     g_sb_hover = false;
     if (g_window) ShowWindow(g_window, SW_HIDE);
+    g_frame.reset();
+    g_body.reset();
+    g_thumb.reset();
+    g_thumb_dirty = true;
+    g_layout_dirty = true;
 }
 
 bool shown() { return g_shown; }
 
 void fit() {
+    g_layout_dirty = true;
+    g_thumb_dirty = true;
     if (g_shown) draw();
 }
 
