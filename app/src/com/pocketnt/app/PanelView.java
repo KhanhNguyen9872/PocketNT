@@ -659,6 +659,7 @@ final class PanelView extends View {
 
     private Doing doing = Doing.NOTHING;
     private float downX, downY;    // where the finger went down, in the view
+    private long downTime;
     private float atX, atY;        // the last place, in the view
     private long twoDownTime;
     private float zoom = 1, panX, panY;

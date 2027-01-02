@@ -1488,19 +1488,6 @@ void open_mixer() {
     taskbar::changed();
 }
 
-void open_mixer() {
-    g_mixer_view = true;
-    refresh();
-    query_app_audio();
-    g_shown = true;
-    g_hover = kHitNone;
-    draw_popup();
-    ShowWindow(g_popup, SW_SHOW);
-    SetForegroundWindow(g_popup);
-    SetTimer(g_popup, kTick, 200, nullptr);
-    taskbar::changed();
-}
-
 void hide() {
     if (!g_shown) return;
     g_shown = false;
