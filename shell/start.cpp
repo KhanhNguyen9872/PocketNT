@@ -8,6 +8,7 @@
 
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -25,7 +26,8 @@ namespace start {
 static constexpr UINT kFound = WM_APP;  // lParam: the programs
 static constexpr UINT kBack = WM_APP + 1;  // to the front again
 static ULONGLONG g_begun;
-static constexpr UINT_PTR kSlide = 1, kGlide = 2;
+static constexpr UINT_PTR kSlide = 1, kGlide = 2, kTipTimer = 3;
+static int g_tip_key = 0;
 
 static constexpr wchar_t kGroupsVal[] = L"StartGroups";
 static constexpr wchar_t kCatsVal[] = L"StartCategories";
@@ -84,13 +86,184 @@ static std::wstring g_rename_buf;
 
 static int g_scroll, g_height, g_selected = -1;
 static int g_footer_hover = -1;
+static bool g_in_menu = false;
 static ULONGLONG g_opened;  // when the menu was
+
+// Fluent rounded context menu with Segoe Fluent Icons (replaces bare Win32 HMENU).
+struct FluentEntry {
+    UINT id = 0;
+    wchar_t glyph = 0;
+    std::wstring label;
+    bool sep = false;
+    bool checked = false;
+    bool submenu = false;
+};
+
+static HWND g_fmenu;
+static bool g_fmenu_open = false;
+static std::vector<FluentEntry> g_fmenu_items;
+static std::vector<RECT> g_fmenu_rects;
+static int g_fmenu_hover = -1, g_fmenu_w = 0, g_fmenu_h = 0, g_fmenu_x = 0, g_fmenu_y = 0;
+static UINT g_fmenu_result = 0;
+
+static std::wstring strip_mnemonic(const wchar_t *s) {
+    std::wstring out;
+    if (!s) return out;
+    for (size_t i = 0; s[i]; ++i) {
+        if (s[i] == L'&') {
+            if (s[i + 1] == L'&') { out.push_back(L'&'); ++i; }
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static void draw_fmenu() {
+    if (!g_fmenu_open || !g_fmenu || g_fmenu_w <= 0 || g_fmenu_h <= 0) return;
+    Canvas c(g_fmenu_w, g_fmenu_h);
+    c.fill({0, 0, g_fmenu_w, g_fmenu_h}, ui::kPanel);
+    for (size_t i = 0; i < g_fmenu_items.size(); ++i) {
+        const FluentEntry &e = g_fmenu_items[i];
+        const RECT &r = g_fmenu_rects[i];
+        if (e.sep) {
+            const int mid = (r.top + r.bottom) / 2;
+            c.fill({r.left + px(8), mid, r.right - px(8), mid + 1}, ui::kBorder);
+            continue;
+        }
+        if (static_cast<int>(i) == g_fmenu_hover) c.round(r, px(6), ui::kHover);
+        const wchar_t g = e.checked ? 0xE73E : e.glyph;
+        if (g) c.symbol(g, {r.left + px(6), r.top, r.left + px(34), r.bottom}, e.checked ? ui::kAccent : ui::kText, 13);
+        const int text_r = e.submenu ? r.right - px(26) : r.right - px(12);
+        c.text(e.label.c_str(), {r.left + px(38), r.top, text_r, r.bottom}, ui::kText, ui::font(12));
+        if (e.submenu) c.symbol(0xE76C, {r.right - px(24), r.top, r.right - px(6), r.bottom}, ui::kFaint, 10);
+    }
+    c.panel(px(8), ui::kBorder);
+    c.show(g_fmenu, g_fmenu_x, g_fmenu_y);
+}
+
+static void close_fmenu() {
+    if (!g_fmenu_open) return;
+    g_fmenu_open = false;
+    g_fmenu_hover = -1;
+    ShowWindow(g_fmenu, SW_HIDE);
+    Canvas(1, 1).show(g_fmenu, 0, 0);
+}
+
+static LRESULT CALLBACK fmenu_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    const POINT p = Canvas::pointer(w, lp);
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_fmenu_open) close_fmenu();
+            return 0;
+        case WM_CANCELMODE:
+        case WM_CLOSE:
+            close_fmenu();
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                close_fmenu();
+            } else if ((wp == VK_DOWN || wp == VK_UP) && !g_fmenu_items.empty()) {
+                int step = (wp == VK_DOWN) ? 1 : -1;
+                int cur = g_fmenu_hover;
+                for (size_t k = 0; k < g_fmenu_items.size(); ++k) {
+                    cur = (cur + step + static_cast<int>(g_fmenu_items.size())) % static_cast<int>(g_fmenu_items.size());
+                    if (!g_fmenu_items[cur].sep) { g_fmenu_hover = cur; draw_fmenu(); break; }
+                }
+            } else if (wp == VK_RETURN && g_fmenu_hover >= 0 && g_fmenu_hover < static_cast<int>(g_fmenu_items.size())) {
+                g_fmenu_result = g_fmenu_items[g_fmenu_hover].id;
+                close_fmenu();
+            }
+            return 0;
+        case WM_MOUSEMOVE: {
+            int hov = -1;
+            for (size_t i = 0; i < g_fmenu_rects.size(); ++i)
+                if (!g_fmenu_items[i].sep && PtInRect(&g_fmenu_rects[i], p)) { hov = static_cast<int>(i); break; }
+            if (hov != g_fmenu_hover) { g_fmenu_hover = hov; draw_fmenu(); }
+            TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
+            TrackMouseEvent(&t);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_fmenu_hover != -1) { g_fmenu_hover = -1; draw_fmenu(); }
+            return 0;
+        case WM_LBUTTONUP:
+            for (size_t i = 0; i < g_fmenu_rects.size(); ++i) {
+                if (!g_fmenu_items[i].sep && PtInRect(&g_fmenu_rects[i], p)) {
+                    g_fmenu_result = g_fmenu_items[i].id;
+                    close_fmenu();
+                    return 0;
+                }
+            }
+            return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+static UINT show_fluent_menu(std::vector<FluentEntry> items, POINT at, bool align_right = false, bool align_bottom = false) {
+    if (!g_fmenu || items.empty() || g_fmenu_open) return 0;
+    taskbar::hide_tip();
+    Canvas measure(1, 1);
+    SelectObject(measure.dc, ui::font(12));
+    int max_tw = px(130);
+    for (const FluentEntry &e : items) {
+        if (e.sep) continue;
+        SIZE sz{};
+        GetTextExtentPoint32W(measure.dc, e.label.c_str(), static_cast<int>(e.label.size()), &sz);
+        max_tw = std::max<int>(max_tw, sz.cx + (e.submenu ? px(24) : 0));
+    }
+    const int pad = px(5);
+    g_fmenu_w = std::min<int>(px(300), max_tw + px(62));
+    g_fmenu_rects.clear();
+    int y = pad;
+    for (const FluentEntry &e : items) {
+        int h = e.sep ? px(9) : px(34);
+        g_fmenu_rects.push_back({pad, y, g_fmenu_w - pad, y + h});
+        y += h + (e.sep ? 0 : px(2));
+    }
+    g_fmenu_h = y + pad;
+    const RECT work = ui::work_area();
+    int x = align_right ? (at.x - g_fmenu_w) : at.x;
+    int py = align_bottom ? (at.y - g_fmenu_h) : at.y;
+    if (x + g_fmenu_w > work.right - px(4)) x = work.right - g_fmenu_w - px(4);
+    if (x < work.left + px(4)) x = work.left + px(4);
+    if (py + g_fmenu_h > work.bottom - px(4)) py = std::max<int>(work.top + px(4), at.y - g_fmenu_h);
+    if (py < work.top + px(4)) py = work.top + px(4);
+    g_fmenu_x = x;
+    g_fmenu_y = py;
+    g_fmenu_items = std::move(items);
+    g_fmenu_hover = -1;
+    g_fmenu_result = 0;
+    g_fmenu_open = true;
+
+    const bool prev_in = g_in_menu;
+    g_in_menu = true;
+    draw_fmenu();
+    ShowWindow(g_fmenu, SW_SHOW);
+    SetForegroundWindow(g_fmenu);
+    SetFocus(g_fmenu);
+    MSG msg{};
+    while (g_fmenu_open && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    close_fmenu();
+    g_in_menu = prev_in;
+    if (g_shown && !g_in_menu) {
+        SetForegroundWindow(g_window);
+        SetFocus(g_window);
+    }
+    UINT res = g_fmenu_result;
+    g_fmenu_items.clear();
+    g_fmenu_rects.clear();
+    return res;
+}
 
 static bool g_caret;  // in the search box, once it was touched or something was typed
 
 // A finger or the pointer that is down: dragging scrolls (or drags a pinned app into a group).
-static bool g_down, g_dragged;
-static int g_down_x, g_down_y, g_down_scroll, g_down_item = -1;
+static bool g_down, g_dragged, g_sb_drag, g_sb_hover;
+static int g_down_x, g_down_y, g_down_scroll, g_down_item = -1, g_sb_grab_y;
 static float g_speed, g_glide;  // in pixels a ms; where it is, more exactly than g_scroll
 static int g_last_y;
 static DWORD g_last_time;
@@ -138,7 +311,20 @@ static bool g_letter_has[27];
 
 static SIZE g_size;  // of the menu. Only layout() measures it: the screen can change at any time, also in the middle of a drawing
 static RECT search_box() { return {px(24), px(18), g_size.cx - px(24), px(54)}; }
-static RECT view() { return {px(12), px(64), g_size.cx - px(12), g_size.cy - px(56)}; }
+static RECT view() { return {px(12), px(64), g_size.cx - px(14), g_size.cy - px(56)}; }
+static RECT sb_track() {
+    const RECT v = view();
+    return {g_size.cx - px(14), v.top, g_size.cx - px(1), v.bottom};
+}
+static RECT sb_thumb() {
+    const RECT v = view();
+    const int tall = v.bottom - v.top;
+    if (g_height <= tall || tall <= 0) return {};
+    const int max_scroll = std::max(1, g_height - tall);
+    const int len = std::max(px(28), tall * tall / g_height);
+    const int at = v.top + (tall - len) * g_scroll / max_scroll;
+    return {g_size.cx - px(12), at, g_size.cx - px(2), at + len};
+}
 
 struct FooterBtn {
     int id;  // 0=user, 1=docs, 2=downloads, 3=network, 4=profile, 5=explorer, 6=settings, 7=power
@@ -489,6 +675,137 @@ static void move_pin_to_front(int prog) {
     }
 }
 
+static bool can_move_pin(int prog, int delta) {
+    std::vector<int> vis;
+    for (size_t i = 0; i < g_pins.size(); ++i) {
+        int idx = index_of(g_pins[i]);
+        if (idx >= 0 && group_of_program(idx) < 0) vis.push_back(static_cast<int>(i));
+    }
+    for (size_t k = 0; k < vis.size(); ++k) {
+        if (index_of(g_pins[vis[k]]) == prog) {
+            int next = static_cast<int>(k) + delta;
+            return next >= 0 && next < static_cast<int>(vis.size());
+        }
+    }
+    return false;
+}
+
+static void move_pin_by(int prog, int delta) {
+    std::vector<int> vis;
+    for (size_t i = 0; i < g_pins.size(); ++i) {
+        int idx = index_of(g_pins[i]);
+        if (idx >= 0 && group_of_program(idx) < 0) vis.push_back(static_cast<int>(i));
+    }
+    for (size_t k = 0; k < vis.size(); ++k) {
+        if (index_of(g_pins[vis[k]]) == prog) {
+            int next = static_cast<int>(k) + delta;
+            if (next >= 0 && next < static_cast<int>(vis.size())) {
+                std::swap(g_pins[vis[k]], g_pins[vis[next]]);
+                programs::set_pins(g_pins);
+            }
+            return;
+        }
+    }
+}
+
+static std::wstring footer_tip_text(int id) {
+    switch (id) {
+        case 0: {
+            wchar_t user[64] = L"";
+            GetEnvironmentVariableW(L"USERNAME", user, 64);
+            return user;
+        }
+        case 1: return text_of(Text::Documents);
+        case 2: return text_of(Text::Downloads);
+        case 3: return text_of(Text::Network);
+        case 4: return text_of(Text::PersonalFolder);
+        case 5: return ui::word(ui::Word::FileExplorer);
+        case 6: return text_of(Text::Settings);
+        case 7: return ui::word(ui::Word::Power);
+        default: return {};
+    }
+}
+
+static bool text_truncated(const std::wstring &s, int max_w, int pt) {
+    if (s.empty() || max_w <= 0) return false;
+    Canvas m(1, 1);
+    SelectObject(m.dc, ui::font(pt));
+    SIZE sz{};
+    GetTextExtentPoint32W(m.dc, s.c_str(), static_cast<int>(s.size()), &sz);
+    return sz.cx > max_w;
+}
+
+static int compute_tip_key(int footer_id, int item_idx) {
+    if (g_in_menu || g_down || g_sb_drag) return 0;
+    if (footer_id >= 1 && footer_id <= 7) return 10 + footer_id;  // icon-only footer buttons
+    if (item_idx >= 0 && item_idx < static_cast<int>(g_items.size())) {
+        const Item &it = g_items[item_idx];
+        if (it.kind == Kind::CatAppIcon && it.index >= 0 && it.index < static_cast<int>(g_all.size()))
+            return 1000 + item_idx;  // icon-only app inside category card
+        if (it.kind == Kind::Program && it.index >= 0 && it.index < static_cast<int>(g_all.size())) {
+            int avail = it.tile ? (it.r.right - it.r.left - px(8)) : (it.r.right - it.r.left - px(60));
+            if (text_truncated(g_all[it.index].name, avail, it.tile ? 11 : 12)) return 1000 + item_idx;
+        } else if (it.kind == Kind::Group && it.index >= 0 && it.index < static_cast<int>(g_groups.size())) {
+            if (text_truncated(g_groups[it.index].name, it.r.right - it.r.left - px(8), 12)) return 1000 + item_idx;
+        } else if (it.kind == Kind::CategoryCard && it.index >= 0 && it.index < static_cast<int>(g_cats.size())) {
+            if (text_truncated(g_cats[it.index].name, it.r.right - it.r.left - px(8), 12)) return 1000 + item_idx;
+        }
+    }
+    return 0;
+}
+
+static void cancel_tip() {
+    g_tip_key = 0;
+    KillTimer(g_window, kTipTimer);
+    taskbar::hide_tip();
+}
+
+static void schedule_tip(int footer_id, int item_idx) {
+    const int key = compute_tip_key(footer_id, item_idx);
+    if (key == g_tip_key) return;
+    taskbar::hide_tip();
+    KillTimer(g_window, kTipTimer);
+    g_tip_key = key;
+    if (key != 0) SetTimer(g_window, kTipTimer, 1000, nullptr);
+}
+
+static void show_scheduled_tip() {
+    KillTimer(g_window, kTipTimer);
+    if (!g_shown || g_in_menu || g_down || g_sb_drag || g_tip_key == 0) return;
+    if (g_tip_key >= 11 && g_tip_key <= 17) {
+        const int fid = g_tip_key - 10;
+        if (g_footer_hover != fid) return;
+        for (const FooterBtn &b : footer_buttons()) {
+            if (b.id == fid) {
+                std::wstring txt = footer_tip_text(fid);
+                if (!txt.empty()) {
+                    POINT top_mid = Canvas::on_screen(g_window, {(b.r.left + b.r.right) / 2, b.r.top - px(4)});
+                    taskbar::show_tip(txt.c_str(), top_mid.x, top_mid.y);
+                }
+                return;
+            }
+        }
+        return;
+    }
+    if (g_tip_key >= 1000) {
+        const int idx = g_tip_key - 1000;
+        if (g_selected != idx || idx < 0 || idx >= static_cast<int>(g_items.size())) return;
+        const Item &it = g_items[idx];
+        std::wstring tip;
+        if ((it.kind == Kind::Program || it.kind == Kind::CatAppIcon) && it.index >= 0 && it.index < static_cast<int>(g_all.size()))
+            tip = g_all[it.index].name;
+        else if (it.kind == Kind::Group && it.index >= 0 && it.index < static_cast<int>(g_groups.size()))
+            tip = g_groups[it.index].name;
+        else if (it.kind == Kind::CategoryCard && it.index >= 0 && it.index < static_cast<int>(g_cats.size()))
+            tip = g_cats[it.index].name;
+        if (!tip.empty()) {
+            const RECT v = view();
+            POINT top_mid = Canvas::on_screen(g_window, {v.left + (it.r.left + it.r.right) / 2, v.top + it.r.top - g_scroll - px(4)});
+            taskbar::show_tip(tip.c_str(), top_mid.x, top_mid.y);
+        }
+    }
+}
+
 static void open_known_folder(REFKNOWNFOLDERID id, const wchar_t *fallback_sub) {
     PWSTR path = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path)) && path) {
@@ -522,6 +839,111 @@ static void show_properties(const Program &p) {
     sei.lpFile = loc.c_str();
     sei.nShow = SW_SHOW;
     ShellExecuteExW(&sei);
+}
+
+static std::wstring reg_str_val(HKEY key, const wchar_t *val) {
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(key, val, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS || bytes < 2) return {};
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return {};
+    std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(key, val, nullptr, &type, reinterpret_cast<BYTE *>(buf.data()), &bytes) != ERROR_SUCCESS) return {};
+    buf.resize(lstrlenW(buf.c_str()));
+    if (type == REG_EXPAND_SZ && buf.find(L'%') != std::wstring::npos) {
+        wchar_t exp[MAX_PATH * 2] = L"";
+        if (ExpandEnvironmentStringsW(buf.c_str(), exp, ARRAYSIZE(exp))) return exp;
+    }
+    return buf;
+}
+
+static DWORD reg_dword_val(HKEY key, const wchar_t *val, DWORD def = 0) {
+    DWORD out = def, sz = sizeof out, type = 0;
+    if (RegQueryValueExW(key, val, nullptr, &type, reinterpret_cast<BYTE *>(&out), &sz) == ERROR_SUCCESS && type == REG_DWORD)
+        return out;
+    return def;
+}
+
+static std::wstring clean_reg_path(std::wstring p) {
+    while (!p.empty() && (p.front() == L'"' || iswspace(p.front()))) p.erase(p.begin());
+    size_t comma = p.rfind(L',');
+    if (comma != std::wstring::npos) {
+        bool digits = true;
+        for (size_t i = comma + 1; i < p.size(); ++i)
+            if (p[i] != L'-' && !iswdigit(p[i])) { digits = false; break; }
+        if (digits) p.resize(comma);
+    }
+    while (!p.empty() && (p.back() == L'"' || iswspace(p.back()))) p.pop_back();
+    return p;
+}
+
+static std::wstring find_uninstall_command(const Program &p) {
+    if (!p.place.empty()) return {};
+    const std::wstring target = clean_reg_path(!p.target.empty() ? p.target : p.path);
+    wchar_t sysdir[MAX_PATH] = L"";
+    GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (!target.empty() && sysdir[0] && lstrlenW(target.c_str()) >= lstrlenW(sysdir) &&
+        StrCmpNIW(target.c_str(), sysdir, lstrlenW(sysdir)) == 0) {
+        return {};
+    }
+    struct Root { HKEY hive; const wchar_t *sub; };
+    static const Root kRoots[] = {
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"},
+        {HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"},
+    };
+    const std::wstring target_dir = [&]() -> std::wstring {
+        size_t sl = target.find_last_of(L"\\/");
+        return sl != std::wstring::npos ? target.substr(0, sl) : L"";
+    }();
+    for (const Root &rt : kRoots) {
+        HKEY base = nullptr;
+        if (RegOpenKeyExW(rt.hive, rt.sub, 0, KEY_READ, &base) != ERROR_SUCCESS) continue;
+        wchar_t subname[256];
+        for (DWORD idx = 0;; ++idx) {
+            DWORD len = ARRAYSIZE(subname);
+            if (RegEnumKeyExW(base, idx, subname, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sk = nullptr;
+            if (RegOpenKeyExW(base, subname, 0, KEY_READ, &sk) != ERROR_SUCCESS) continue;
+            if (reg_dword_val(sk, L"SystemComponent", 0) != 0 || !reg_str_val(sk, L"ParentKeyName").empty()) {
+                RegCloseKey(sk);
+                continue;
+            }
+            std::wstring uninst = reg_str_val(sk, L"UninstallString");
+            if (uninst.empty()) {
+                RegCloseKey(sk);
+                continue;
+            }
+            std::wstring dname = reg_str_val(sk, L"DisplayName");
+            std::wstring dicon = clean_reg_path(reg_str_val(sk, L"DisplayIcon"));
+            std::wstring iloc = clean_reg_path(reg_str_val(sk, L"InstallLocation"));
+            while (!iloc.empty() && (iloc.back() == L'\\' || iloc.back() == L'/')) iloc.pop_back();
+            RegCloseKey(sk);
+            bool matched = (!dname.empty() && same_ci(dname, p.name)) ||
+                           (!target.empty() && !dicon.empty() && same_ci(dicon, target)) ||
+                           (!target_dir.empty() && !iloc.empty() && iloc.size() >= 6 &&
+                            target_dir.size() >= iloc.size() &&
+                            StrCmpNIW(target_dir.c_str(), iloc.c_str(), static_cast<int>(iloc.size())) == 0 &&
+                            (target_dir.size() == iloc.size() || target_dir[iloc.size()] == L'\\'));
+            if (matched) {
+                RegCloseKey(base);
+                return uninst;
+            }
+        }
+        RegCloseKey(base);
+    }
+    return {};
+}
+
+static void run_uninstall_command(const std::wstring &cmd) {
+    if (cmd.empty()) return;
+    std::wstring line = cmd;
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return;
+    }
+    ui::open(L"control.exe", L"appwiz.cpl");
 }
 
 static std::wstring view_mode_label(ViewMode m) {
@@ -1003,8 +1425,12 @@ static void draw() {
     c.fill(edge, ui::kPanel);
     const int tall = v.bottom - v.top;
     if (g_height > tall) {
-        int len = std::max(px(24), tall * tall / g_height), at = v.top + (tall - len) * g_scroll / (g_height - tall);
-        c.round({s.cx - px(8), at, s.cx - px(5), at + len}, px(1), ui::kFaint, 160);
+        const RECT th = sb_thumb();
+        const bool active = g_sb_drag || g_sb_hover;
+        if (active) c.round({s.cx - px(10), v.top, s.cx - px(3), v.bottom}, px(3), ui::kField, 180);
+        const int x0 = active ? s.cx - px(9) : s.cx - px(7);
+        const int x1 = active ? s.cx - px(4) : s.cx - px(4);
+        c.round({x0, th.top, x1, th.bottom}, active ? px(3) : px(1), g_sb_drag ? ui::kAccent : ui::kFaint, active ? 230 : 160);
     }
     c.opaque(edge);
     place();
@@ -1050,8 +1476,12 @@ static bool tapped_beside() {
 
 void hide() {
     if (!g_shown) return;
+    close_fmenu();
+    cancel_tip();
     g_shown = false;
     g_down = false;
+    g_sb_drag = false;
+    g_sb_hover = false;
     g_rename_target = RenameTarget::None;
     g_footer_hover = -1;
     KillTimer(g_window, kSlide);
@@ -1135,15 +1565,12 @@ static void jump_to_bucket(int bucket) {
 }
 
 static void show_view_mode_menu(POINT at) {
-    HMENU menu = ui::popup_menu();
-    auto add = [&](UINT id, ViewMode m, Text t) {
-        AppendMenuW(menu, MF_STRING | (g_view_mode == m ? MF_CHECKED : 0), id, text_of(t));
+    std::vector<FluentEntry> items = {
+        {1, 0xF0E2, text_of(Text::ViewCategory), false, g_view_mode == ViewMode::Category, false},
+        {2, 0xE80A, text_of(Text::ViewGrid), false, g_view_mode == ViewMode::Grid, false},
+        {3, 0xE8FD, text_of(Text::ViewList), false, g_view_mode == ViewMode::List, false},
     };
-    add(1, ViewMode::Category, Text::ViewCategory);
-    add(2, ViewMode::Grid, Text::ViewGrid);
-    add(3, ViewMode::List, Text::ViewList);
-    UINT cmd = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD | TPM_RIGHTALIGN), at.x, at.y, 0, g_window, nullptr);
-    DestroyMenu(menu);
+    UINT cmd = show_fluent_menu(std::move(items), at, true, false);
     if (cmd == 1) set_view_mode(ViewMode::Category);
     else if (cmd == 2) set_view_mode(ViewMode::Grid);
     else if (cmd == 3) set_view_mode(ViewMode::List);
@@ -1354,29 +1781,24 @@ static void typed_changed() {
 }
 
 static void background_menu(POINT at) {
-    HMENU menu = ui::popup_menu();
-    HMENU view_sub = ui::popup_menu();
-    AppendMenuW(view_sub, MF_STRING | (g_view_mode == ViewMode::Category ? MF_CHECKED : 0), 1, text_of(Text::ViewCategory));
-    AppendMenuW(view_sub, MF_STRING | (g_view_mode == ViewMode::Grid ? MF_CHECKED : 0), 2, text_of(Text::ViewGrid));
-    AppendMenuW(view_sub, MF_STRING | (g_view_mode == ViewMode::List ? MF_CHECKED : 0), 3, text_of(Text::ViewList));
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view_sub), text_of(Text::All));
-    AppendMenuW(menu, MF_STRING, 4, text_of(Text::JumpToLetter));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (g_show_pinned ? MF_CHECKED : 0), 10, text_of(Text::ShowPinned));
-    AppendMenuW(menu, MF_STRING | (g_show_new ? MF_CHECKED : 0), 11, text_of(Text::ShowNewBadges));
-    AppendMenuW(menu, MF_STRING | (g_show_folders ? MF_CHECKED : 0), 12, text_of(Text::ShowFooterFolders));
-    AppendMenuW(menu, MF_STRING | (g_compact ? MF_CHECKED : 0), 13, text_of(Text::CompactGrid));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 20, text_of(Text::NewCategory));
-    if (!g_custom_cats.empty() || !g_cat_assigns.empty()) AppendMenuW(menu, MF_STRING, 21, text_of(Text::ResetCategories));
-    AppendMenuW(menu, MF_STRING, 22, text_of(Text::RefreshApps));
+    std::vector<FluentEntry> items;
+    items.push_back({1, 0xF0E2, std::wstring(text_of(Text::ViewPrefix)) + view_mode_label(g_view_mode), false, false, true});
+    items.push_back({4, 0xE8CB, text_of(Text::JumpToLetter), false, false, false});
+    items.push_back({0, 0, L"", true, false, false});
+    items.push_back({10, 0xE718, text_of(Text::ShowPinned), false, g_show_pinned, false});
+    items.push_back({11, 0xE734, text_of(Text::ShowNewBadges), false, g_show_new, false});
+    items.push_back({12, 0xE8B7, text_of(Text::ShowFooterFolders), false, g_show_folders, false});
+    items.push_back({13, 0xE80A, text_of(Text::CompactGrid), false, g_compact, false});
+    items.push_back({0, 0, L"", true, false, false});
+    items.push_back({20, 0xE8F4, text_of(Text::NewCategory), false, false, false});
+    if (!g_custom_cats.empty() || !g_cat_assigns.empty())
+        items.push_back({21, 0xE777, text_of(Text::ResetCategories), false, false, false});
+    items.push_back({22, 0xE72C, text_of(Text::RefreshApps), false, false, false});
 
-    UINT cmd = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
-    DestroyMenu(menu);
-    if (cmd == 1) set_view_mode(ViewMode::Category);
-    else if (cmd == 2) set_view_mode(ViewMode::Grid);
-    else if (cmd == 3) set_view_mode(ViewMode::List);
-    else if (cmd == 4) {
+    UINT cmd = show_fluent_menu(std::move(items), at);
+    if (cmd == 1) {
+        show_view_mode_menu(at);
+    } else if (cmd == 4) {
         g_az_jump = true;
         g_scroll = 0;
         g_selected = -1;
@@ -1427,14 +1849,14 @@ static void background_menu(POINT at) {
 }
 
 static void footer_menu(POINT at) {
-    HMENU menu = ui::popup_menu();
-    AppendMenuW(menu, MF_STRING, 1, ui::word(ui::Word::FileExplorer));
-    AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::TaskManager));
-    AppendMenuW(menu, MF_STRING, 3, ui::word(ui::Word::Run));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (g_show_folders ? MF_CHECKED : 0), 4, text_of(Text::ShowFooterFolders));
-    UINT cmd = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD | TPM_BOTTOMALIGN), at.x, at.y, 0, g_window, nullptr);
-    DestroyMenu(menu);
+    std::vector<FluentEntry> items = {
+        {1, 0xE8B7, ui::word(ui::Word::FileExplorer), false, false, false},
+        {2, 0xE9D9, ui::word(ui::Word::TaskManager), false, false, false},
+        {3, 0xE756, ui::word(ui::Word::Run), false, false, false},
+        {0, 0, L"", true, false, false},
+        {4, 0xE8D4, text_of(Text::ShowFooterFolders), false, g_show_folders, false},
+    };
+    UINT cmd = show_fluent_menu(std::move(items), at, false, true);
     if (cmd == 1) { hide(); ui::open(L"explorer.exe", L"C:\\"); }
     else if (cmd == 2) { hide(); ui::open(L"taskmgr.exe"); }
     else if (cmd == 3) { hide(); ui::run_dialog(taskbar::window()); }
@@ -1449,15 +1871,20 @@ static void footer_menu(POINT at) {
 static void item_menu(int item, POINT at) {
     const Item it = g_items[item];
     if (it.kind == Kind::Group && it.index >= 0 && it.index < static_cast<int>(g_groups.size())) {
-        HMENU menu = ui::popup_menu();
-        AppendMenuW(menu, MF_STRING, 1, text_of(Text::Open));
-        SetMenuDefaultItem(menu, 1, FALSE);
-        AppendMenuW(menu, MF_STRING, 2, text_of(Text::RenameGroup));
-        if (it.index > 0) AppendMenuW(menu, MF_STRING, 3, text_of(Text::MoveToFront));
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 4, text_of(Text::Ungroup));
-        UINT cmd = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
-        DestroyMenu(menu);
+        std::vector<FluentEntry> items;
+        if (it.index > 0) {
+            items.push_back({3, 0xE74A, text_of(Text::MoveToFront), false, false, false});
+            items.push_back({5, 0xE72B, text_of(Text::MoveLeft), false, false, false});
+        }
+        if (it.index + 1 < static_cast<int>(g_groups.size()))
+            items.push_back({6, 0xE72A, text_of(Text::MoveRight), false, false, false});
+        if (!items.empty()) items.push_back({0, 0, L"", true, false, false});
+        items.push_back({1, 0xE8A7, text_of(Text::Open), false, false, false});
+        items.push_back({2, 0xE8AC, text_of(Text::RenameGroup), false, false, false});
+        items.push_back({0, 0, L"", true, false, false});
+        items.push_back({4, 0xE74D, text_of(Text::Ungroup), false, false, false});
+
+        UINT cmd = show_fluent_menu(std::move(items), at);
         if (cmd == 1) {
             activate_item(item);
         } else if (cmd == 2) {
@@ -1476,6 +1903,16 @@ static void item_menu(int item, POINT at) {
             save_groups();
             layout();
             draw();
+        } else if (cmd == 5 && it.index > 0) {
+            std::swap(g_groups[it.index], g_groups[it.index - 1]);
+            save_groups();
+            layout();
+            draw();
+        } else if (cmd == 6 && it.index + 1 < static_cast<int>(g_groups.size())) {
+            std::swap(g_groups[it.index], g_groups[it.index + 1]);
+            save_groups();
+            layout();
+            draw();
         } else if (cmd == 4) {
             g_groups.erase(g_groups.begin() + it.index);
             save_groups();
@@ -1488,17 +1925,16 @@ static void item_menu(int item, POINT at) {
     if (it.kind == Kind::CategoryCard && it.index >= 0 && it.index < static_cast<int>(g_cats.size())) {
         const std::wstring key = g_cats[it.index].key;
         const std::wstring cur_name = g_cats[it.index].name;
-        HMENU menu = ui::popup_menu();
-        AppendMenuW(menu, MF_STRING, 1, text_of(Text::Open));
-        SetMenuDefaultItem(menu, 1, FALSE);
-        AppendMenuW(menu, MF_STRING, 2, text_of(Text::RenameCategory));
-        AppendMenuW(menu, MF_STRING, 3, text_of(Text::NewCategory));
+        std::vector<FluentEntry> items = {
+            {1, 0xE8A7, text_of(Text::Open), false, false, false},
+            {2, 0xE8AC, text_of(Text::RenameCategory), false, false, false},
+            {3, 0xE8F4, text_of(Text::NewCategory), false, false, false},
+        };
         if (!g_custom_cats.empty() || !g_cat_assigns.empty()) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 4, text_of(Text::ResetCategories));
+            items.push_back({0, 0, L"", true, false, false});
+            items.push_back({4, 0xE777, text_of(Text::ResetCategories), false, false, false});
         }
-        UINT cmd = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
-        DestroyMenu(menu);
+        UINT cmd = show_fluent_menu(std::move(items), at);
         if (cmd == 1) {
             activate_item(item);
         } else if (cmd == 2) {
@@ -1548,52 +1984,57 @@ static void item_menu(int item, POINT at) {
     const int in_group = group_of_program(program);
     const bool has_file = !p.path.empty() && p.place.empty();
     const bool on_bar = has_file && taskbar::is_pinned(p.path, p.target);
+    const std::wstring uninst_cmd = find_uninstall_command(p);
     const std::wstring cur_cat = category_of_program(program);
     const auto cat_choices = all_category_choices();
 
-    HMENU menu = ui::popup_menu();
-    AppendMenuW(menu, MF_STRING, 10, text_of(Text::Open));
-    SetMenuDefaultItem(menu, 10, FALSE);
-    if (programs::can_limit(p)) AppendMenuW(menu, MF_STRING, 3, text_of(Text::NoAdmin));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(menu, MF_STRING, 1, ui::word(is_pinned ? ui::Word::Unpin : ui::Word::Pin));
-    if (is_pinned && in_group < 0 && pinned != g_pins.begin()) AppendMenuW(menu, MF_STRING, 11, text_of(Text::MoveToFront));
-    if (has_file) AppendMenuW(menu, MF_STRING, 4, text_of(on_bar ? Text::UnpinFromTaskbar : Text::PinToTaskbar));
-    AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::ToDesktop));
-
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    if (in_group >= 0) {
-        AppendMenuW(menu, MF_STRING, 5, text_of(Text::RemoveFromGroup));
-    } else {
-        AppendMenuW(menu, MF_STRING, 6, text_of(Text::NewGroup));
-        if (!g_groups.empty()) {
-            HMENU gsub = ui::popup_menu();
-            for (size_t gi = 0; gi < g_groups.size() && gi < 32; ++gi)
-                AppendMenuW(gsub, MF_STRING, 100 + static_cast<UINT>(gi), g_groups[gi].name.c_str());
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(gsub), text_of(Text::AddToGroup));
+    std::vector<FluentEntry> items;
+    if (is_pinned && in_group < 0) {
+        if (can_move_pin(program, -1)) {
+            items.push_back({11, 0xE74A, text_of(Text::MoveToFront), false, false, false});
+            items.push_back({15, 0xE72B, text_of(Text::MoveLeft), false, false, false});
+        }
+        if (can_move_pin(program, +1)) {
+            items.push_back({16, 0xE72A, text_of(Text::MoveRight), false, false, false});
         }
     }
-
-    // Category assignment submenu (works in all views for deep customization).
-    HMENU csub = ui::popup_menu();
-    for (size_t ci = 0; ci < cat_choices.size() && ci < 40; ++ci) {
-        UINT flags = MF_STRING | (same_ci(cat_choices[ci].first, cur_cat) ? MF_CHECKED : 0);
-        AppendMenuW(csub, flags, 200 + static_cast<UINT>(ci), cat_choices[ci].second.c_str());
+    if (in_group >= 0) {
+        items.push_back({5, 0xE8F3, text_of(Text::RemoveFromGroup), false, false, false});
+    } else {
+        items.push_back({6, 0xE8F4, text_of(Text::NewGroup), false, false, false});
+        if (!g_groups.empty()) items.push_back({30, 0xE8B7, text_of(Text::AddToGroup), false, false, true});
     }
-    AppendMenuW(csub, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(csub, MF_STRING, 250, text_of(Text::NewCategory));
-    if (has_custom_assign(program)) AppendMenuW(csub, MF_STRING, 251, text_of(Text::ResetCategory));
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(csub), text_of(Text::MoveToCategory));
+    items.push_back({1, is_pinned ? static_cast<wchar_t>(0xE77A) : static_cast<wchar_t>(0xE718),
+                     strip_mnemonic(ui::word(is_pinned ? ui::Word::Unpin : ui::Word::Pin)), false, false, false});
 
-    if (has_file) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 12, text_of(Text::OpenLocation));
-        AppendMenuW(menu, MF_STRING, 13, text_of(Text::Properties));
+    items.push_back({0, 0, L"", true, false, false});
+    items.push_back({10, 0xE8A7, text_of(Text::Open), false, false, false});
+    if (programs::can_limit(p)) items.push_back({3, 0xE7EF, text_of(Text::NoAdmin), false, false, false});
+    if (has_file) items.push_back({12, 0xE8B7, text_of(Text::OpenLocation), false, false, false});
+
+    items.push_back({0, 0, L"", true, false, false});
+    if (has_file) items.push_back({4, on_bar ? static_cast<wchar_t>(0xE77A) : static_cast<wchar_t>(0xE840),
+                                   text_of(on_bar ? Text::UnpinFromTaskbar : Text::PinToTaskbar), false, false, false});
+    items.push_back({31, 0xF0E2, text_of(Text::MoveToCategory), false, false, true});
+    items.push_back({2, 0xE8A5, strip_mnemonic(ui::word(ui::Word::ToDesktop)), false, false, false});
+    if (has_file) items.push_back({13, 0xE946, text_of(Text::Properties), false, false, false});
+    if (!uninst_cmd.empty()) items.push_back({14, 0xE74D, text_of(Text::Uninstall), false, false, false});
+
+    UINT command = show_fluent_menu(std::move(items), at);
+    if (command == 30) {
+        std::vector<FluentEntry> sub;
+        for (size_t gi = 0; gi < g_groups.size() && gi < 32; ++gi)
+            sub.push_back({100 + static_cast<UINT>(gi), 0xE8B7, g_groups[gi].name, false, false, false});
+        command = show_fluent_menu(std::move(sub), at);
+    } else if (command == 31) {
+        std::vector<FluentEntry> sub;
+        for (size_t ci = 0; ci < cat_choices.size() && ci < 40; ++ci)
+            sub.push_back({200 + static_cast<UINT>(ci), 0xF0E2, cat_choices[ci].second, false, same_ci(cat_choices[ci].first, cur_cat), false});
+        sub.push_back({0, 0, L"", true, false, false});
+        sub.push_back({250, 0xE8F4, text_of(Text::NewCategory), false, false, false});
+        if (has_custom_assign(program)) sub.push_back({251, 0xE777, text_of(Text::ResetCategory), false, false, false});
+        command = show_fluent_menu(std::move(sub), at);
     }
-
-    UINT command = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
-    DestroyMenu(menu);
 
     if (command == 10) {
         hide();
@@ -1606,6 +2047,18 @@ static void item_menu(int item, POINT at) {
         draw();
         return;
     }
+    if (command == 15) {
+        move_pin_by(program, -1);
+        layout();
+        draw();
+        return;
+    }
+    if (command == 16) {
+        move_pin_by(program, +1);
+        layout();
+        draw();
+        return;
+    }
     if (command == 12) {
         hide();
         open_file_location(p);
@@ -1613,6 +2066,11 @@ static void item_menu(int item, POINT at) {
     }
     if (command == 13) {
         show_properties(p);
+        return;
+    }
+    if (command == 14 && !uninst_cmd.empty()) {
+        hide();
+        run_uninstall_command(uninst_cmd);
         return;
     }
     if (command == 4) {
@@ -1702,6 +2160,17 @@ static void item_menu(int item, POINT at) {
 }
 
 void power_menu(HWND owner, POINT at) {
+    if (g_fmenu && owner == g_window) {
+        std::vector<FluentEntry> items = {
+            {1, 0xE7E8, strip_mnemonic(ui::word(ui::Word::ShutDown)), false, false, false},
+            {2, 0xE777, strip_mnemonic(ui::word(ui::Word::Restart)), false, false, false},
+        };
+        UINT command = show_fluent_menu(std::move(items), at, true, true);
+        if (!command) return;
+        hide();
+        CloseHandle(ui::end_session(command == 2));
+        return;
+    }
     HMENU menu = ui::popup_menu();
     AppendMenuW(menu, MF_STRING, 1, ui::word(ui::Word::ShutDown));
     AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::Restart));
@@ -1741,10 +2210,13 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_speed *= std::pow(0.997f, static_cast<float>(past));
                 scroll_to(static_cast<int>(g_glide));
                 if (std::fabs(g_speed) < 0.05f || (g_scroll == before && std::fabs(g_glide - g_scroll) >= 1)) KillTimer(w, kGlide);
+            } else if (wp == kTipTimer) {
+                show_scheduled_tip();
             }
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) != WA_INACTIVE) return 0;
+            if (g_in_menu) return 0;
             if (g_shown && GetTickCount64() - g_begun < 30000 && reinterpret_cast<HWND>(lp) == taskbar::desktop() && GetAsyncKeyState(VK_LBUTTON) >= 0 && !tapped_beside())
                 PostMessageW(w, kBack, 0, 0);
             else hide();
@@ -1759,7 +2231,30 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_shown) SetForegroundWindow(w), SetFocus(w);
             return 0;
         case WM_KILLFOCUS: caret(false); return 0;
-        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDOWN: {
+            cancel_tip();
+            const RECT v = view();
+            const RECT tr = sb_track();
+            POINT pt{x, y};
+            if (g_height > (v.bottom - v.top) && PtInRect(&tr, pt)) {
+                KillTimer(w, kGlide);
+                const RECT th = sb_thumb();
+                g_sb_drag = true;
+                g_sb_hover = true;
+                const int tall = v.bottom - v.top;
+                const int len = th.bottom - th.top;
+                const int span = std::max(1, tall - len);
+                if (y >= th.top && y <= th.bottom) {
+                    g_sb_grab_y = y - th.top;
+                } else {
+                    g_sb_grab_y = len / 2;
+                    int clamped = std::clamp<int>(y - g_sb_grab_y - v.top, 0, span);
+                    scroll_to(clamped * (g_height - tall) / span);
+                }
+                SetCapture(w);
+                draw();
+                return 0;
+            }
             g_down = true;
             g_dragged = KillTimer(w, kGlide);
             g_speed = 0;
@@ -1772,7 +2267,26 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             SetCapture(w);
             select(g_down_item);
             return 0;
+        }
         case WM_MOUSEMOVE: {
+            if (g_sb_drag) {
+                const RECT v = view();
+                const RECT th = sb_thumb();
+                const int tall = v.bottom - v.top;
+                const int len = th.bottom - th.top;
+                const int span = std::max(1, tall - len);
+                int clamped = std::clamp<int>(y - g_sb_grab_y - v.top, 0, span);
+                scroll_to(clamped * (g_height - tall) / span);
+                return 0;
+            }
+            const RECT v = view();
+            const RECT tr = sb_track();
+            POINT pt{x, y};
+            const bool hsb = !g_down && g_height > (v.bottom - v.top) && PtInRect(&tr, pt);
+            if (hsb != g_sb_hover) {
+                g_sb_hover = hsb;
+                draw();
+            }
             const int fh = g_down ? -1 : footer_at(x, y);
             if (fh != g_footer_hover) {
                 g_footer_hover = fh;
@@ -1795,11 +2309,30 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     select(item_at(x, y));
                 }
             } else if (!g_down) {
-                select(item_at(x, y));
+                int hit = hsb ? -1 : item_at(x, y);
+                select(hit);
+                schedule_tip(fh, hit);
             }
+            TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
+            TrackMouseEvent(&t);
             return 0;
         }
+        case WM_MOUSELEAVE:
+            cancel_tip();
+            if (g_footer_hover != -1 || g_sb_hover) {
+                g_footer_hover = -1;
+                g_sb_hover = false;
+                g_frame_old = true;
+                draw();
+            }
+            return 0;
         case WM_LBUTTONUP: {
+            if (g_sb_drag) {
+                g_sb_drag = false;
+                ReleaseCapture();
+                draw();
+                return 0;
+            }
             bool click = g_down && !g_dragged;
             int src_item = g_down_item;
             g_down = false;
@@ -1872,7 +2405,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_MOUSEWHEEL: scroll_to(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(60) / WHEEL_DELTA); return 0;
+        case WM_MOUSEWHEEL: cancel_tip(); scroll_to(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(60) / WHEEL_DELTA); return 0;
         case WM_KEYDOWN:
             switch (wp) {
                 case VK_ESCAPE:
@@ -1947,6 +2480,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 void init() {
     g_begun = GetTickCount64();
     g_window = ui::popup(L"PntStart", proc);
+    g_fmenu = ui::popup(L"PntStartMenu", fmenu_proc);
     g_pins = programs::pins();
     load_prefs();
     load_groups();
