@@ -196,9 +196,16 @@ void switch_desktop(int index) {
     taskbar::refresh_now();
 }
 
+static void renumber_desktops() {
+    for (int i = 0; i < static_cast<int>(g_desktops.size()); ++i)
+        g_desktops[i].number = i + 1;
+    g_next_number = static_cast<int>(g_desktops.size()) + 1;
+}
+
 void add_desktop(bool enter) {
     if (static_cast<int>(g_desktops.size()) >= kMaxDesktops) return;
-    g_desktops.push_back({g_next_number++, {}, nullptr});
+    g_desktops.push_back({static_cast<int>(g_desktops.size()) + 1, {}, nullptr});
+    renumber_desktops();
     if (enter) switch_desktop(static_cast<int>(g_desktops.size()) - 1);
 }
 
@@ -233,6 +240,7 @@ void close_desktop(int index) {
         if (index < g_current) --g_current;
     }
 
+    renumber_desktops();
     g_switching = prev_switching;
     taskbar::refresh_now();
 }
