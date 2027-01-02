@@ -51,7 +51,6 @@ final class PhoneStatus {
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean monitoring;
     private int ownBrightness;  // 1 to 100, chosen in Quick Settings for our windows; 0: as Android has it
-    private boolean wasAutoBrightness;
     private String lastSent = "";
 
     private final Runnable push = () -> push(false);
@@ -114,69 +113,28 @@ final class PhoneStatus {
 
     // ---- The brightness ----
 
-    private static int maxSystemBrightness() {
-        int most = 255;
-        try {  // some phones count further
-            int id = Resources.getSystem().getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android");
-            if (id != 0) most = Math.max(most, Resources.getSystem().getInteger(id));
-        } catch (Resources.NotFoundException ignored) {
-        }
-        return most;
-    }
-
-    private static double linearBrightness(int percent) {
-        double g = Math.max(1, Math.min(100, percent)) / 100.0;
-        double v = g <= R ? (g / R) * (g / R) : Math.exp((g - C) / A) + B;
-        return Math.max(0.004, Math.min(1.0, v / 12.0));
-    }
-
-    /** Writes Android system brightness when WRITE_SETTINGS is allowed (works even on OEM game modes that ignore per-window sbrt); otherwise falls back to per-window brightness. */
+    /** For our windows only, and while they are in front: Android's own setting would need a permission that few apps should have. */
     void setBrightness(int percent) {
-        int clamped = Math.max(0, Math.min(100, percent));
-        if (Settings.System.canWrite(app)) {
-            try {
-                if (clamped == 0) {
-                    ownBrightness = 0;
-                    if (wasAutoBrightness) {
-                        Settings.System.putInt(app.getContentResolver(),
-                                Settings.System.SCREEN_BRIGHTNESS_MODE,
-                                Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
-                        wasAutoBrightness = false;
-                    }
-                } else {
-                    int mode = Settings.System.getInt(app.getContentResolver(),
-                            Settings.System.SCREEN_BRIGHTNESS_MODE,
-                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-                    if (mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC) {
-                        wasAutoBrightness = true;
-                        Settings.System.putInt(app.getContentResolver(),
-                                Settings.System.SCREEN_BRIGHTNESS_MODE,
-                                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-                    }
-                    int most = maxSystemBrightness();
-                    int raw = Math.max(1, Math.min(most, (int) Math.round(linearBrightness(clamped) * most)));
-                    Settings.System.putInt(app.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, raw);
-                    ownBrightness = 0;
-                }
-                push(false);
-                return;
-            } catch (RuntimeException ignored) {
-            }
-        }
-        ownBrightness = clamped;
+        ownBrightness = Math.max(0, Math.min(100, percent));
         push(false);
     }
 
     /** What a window of ours asks for. */
     float windowBrightness() {
         if (ownBrightness == 0) return WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
-        return (float) linearBrightness(ownBrightness);
+        double g = ownBrightness / 100.0;
+        double v = g <= R ? (g / R) * (g / R) : Math.exp((g - C) / A) + B;
+        return (float) Math.max(0.004, Math.min(1.0, v / 12.0));
     }
 
     private int brightness() {
         if (ownBrightness > 0) return ownBrightness;
-        int raw = Settings.System.getInt(app.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
-        int most = maxSystemBrightness();
+        int raw = Settings.System.getInt(app.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128), most = 255;
+        try {  // some phones count further
+            int id = Resources.getSystem().getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android");
+            if (id != 0) most = Math.max(most, Resources.getSystem().getInteger(id));
+        } catch (Resources.NotFoundException ignored) {
+        }
         double v = Math.max(0.0, Math.min(1.0, raw / (double) Math.max(most, raw))) * 12.0;
         double g = v <= 1.0 ? R * Math.sqrt(v) : A * Math.log(v - B) + C;
         return Math.max(1, Math.min(100, (int) Math.round(g * 100.0)));
