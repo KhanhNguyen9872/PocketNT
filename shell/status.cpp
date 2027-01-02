@@ -1034,12 +1034,20 @@ static void draw_popup() {
     c.symbol(0xE700, l.menu_btn, ui::kText, 14);
 
     c.panel(px(8), ui::kBorder);
-    POINT pt = popup_anchor(l.w, l.h);
+    RECT work = ui::work_area();
+    const int gap = px(12);
+    const taskbar::Side s = taskbar::side();
+    int px0 = work.right - gap - l.w;
+    int py0 = work.bottom - gap - l.h;
+    if (s == taskbar::Side::Top) py0 = work.top + gap;
+    else if (s == taskbar::Side::Left) px0 = work.left + gap;
+    px0 = std::clamp<int>(px0, work.left + px(4), std::max<int>(work.left + px(4), work.right - l.w - px(4)));
+    py0 = std::clamp<int>(py0, work.top + px(4), std::max<int>(work.top + px(4), work.bottom - l.h - px(4)));
     if (GetTickCount64() - g_opened < ui::kSlideTime) {
-        ui::slide_panel(c, g_popup, pt.x, pt.y + l.h, g_opened);
+        ui::slide_panel_to(c, g_popup, px0, py0, static_cast<int>(s), g_opened);
     } else {
         KillTimer(g_popup, kSlide);
-        c.show(g_popup, pt.x, pt.y);
+        c.show(g_popup, px0, py0);
     }
 }
 
@@ -1472,6 +1480,19 @@ void open_mixer() {
     ShowWindow(g_popup, SW_SHOW);
     SetForegroundWindow(g_popup);
     SetTimer(g_popup, kSlide, ui::kSlideTick, nullptr);
+    SetTimer(g_popup, kTick, 200, nullptr);
+    taskbar::changed();
+}
+
+void open_mixer() {
+    g_mixer_view = true;
+    refresh();
+    query_app_audio();
+    g_shown = true;
+    g_hover = kHitNone;
+    draw_popup();
+    ShowWindow(g_popup, SW_SHOW);
+    SetForegroundWindow(g_popup);
     SetTimer(g_popup, kTick, 200, nullptr);
     taskbar::changed();
 }
