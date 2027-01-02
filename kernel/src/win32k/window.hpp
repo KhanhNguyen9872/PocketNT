@@ -422,12 +422,15 @@ bool draw_icon(Dc& d, u64 hicon, i32 x, i32 y, i32 cx, i32 cy, u32 flags = 3, bo
 u32 pointer_shape();  // the same of the pointer as it is now: 0 as well where the program has hidden it
 bool pointer_held();  // a game turns its view with the mouse: it hides the pointer, and keeps it in one place
 u32 cursor_shape(u64 hcursor);  // an IDC_* number, 0 for none, 1 for a program's own
-// A pointer as a picture, for one that is a program's own: its colours, and where in it the pointer points.
+// A pointer as a picture, for one that is a program's own or loaded from Windows' cursor scheme.
 struct PointerPicture {
-    i32 w = 0, h = 0, x = 0, y = 0;
+    i32 w = 0, h = 0, x = 0, y = 0, usual = 32;
     std::vector<u32> bgra;
 };
-bool pointer_picture(PointerPicture& out);  // of the pointer as it is now
+bool pointer_picture(PointerPicture& out);  // of the pointer as it is now (current .ani step if animated)
+u64 pointer_picture_key();                  // non-zero when the current cursor has pixels; changes per .ani frame & reload
+u32 pointer_anim_ms();                      // delay until next .ani frame in ms, or 0 when static
+void reload_system_cursors();               // reloads system cursors from HKCU\Control Panel\Cursors
 u64 system_cursor(u32 id);      // the handle that LoadCursor gives for an IDC_* number
 i32 icon_pixels(u64 hicon, std::vector<u32>& bgra);  // its width and height, 0 if it has none
 
