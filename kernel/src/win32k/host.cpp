@@ -976,11 +976,11 @@ float progress(Motion kind, u64 elapsed, bool dropdown) {
         return kind == Motion::Close ? sample(90, {0, .08f, .28f, .58f, 1})
                                      : sample(140, {0, .3f, .55f, .74f, .88f, .97f, 1});
     switch (kind) {
-    case Motion::Open: return sample(190, {0, .34f, .57f, .74f, .85f, .93f, .97f, .99f, 1});
-    case Motion::Close: return sample(120, {0, .14f, .34f, .60f, .84f, 1});
-    case Motion::Resize: return sample(260, {0, .02f, .08f, .20f, .42f, .68f, .84f, .93f, .97f, .99f, 1});
-    case Motion::Minimize: return sample(220, {0, .06f, .16f, .30f, .46f, .63f, .78f, .90f, .97f, 1});
-    case Motion::Restore: return sample(210, {0, .28f, .52f, .70f, .83f, .91f, .96f, .99f, 1});
+    case Motion::Open: return sample(170, {0, .34f, .57f, .74f, .85f, .93f, .97f, .99f, 1});
+    case Motion::Close: return sample(110, {0, .14f, .34f, .60f, .84f, 1});
+    case Motion::Resize: return sample(165, {0, .12f, .30f, .52f, .72f, .86f, .94f, .98f, 1});
+    case Motion::Minimize: return sample(155, {0, .10f, .24f, .42f, .60f, .77f, .90f, .97f, 1});
+    case Motion::Restore: return sample(155, {0, .32f, .56f, .74f, .86f, .93f, .97f, .99f, 1});
     default: return 1;
     }
 }

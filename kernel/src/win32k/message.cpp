@@ -808,8 +808,10 @@ void touch_does(Window* w, u64 hit, i32 x, i32 y) {
 bool resolve_mouse(Call& c, Queue& q, Msg& m) {
     m.raw = false;
     if (m.still && (m.x != input_state().x || m.y != input_state().y)) return false;  // the mouse has moved since, and that was told
-    Window* w = q.capture ? window(q.capture) : window_from_point(m.x, m.y);
-    bool captured = q.capture && w;
+    Window* hw = m.hwnd ? window(m.hwnd) : nullptr;
+    const bool vpad = hw && hw->visible() && !hw->destroying && hw->cls && str(hw->cls->name) == u"PntTouchpad";
+    Window* w = vpad ? hw : (q.capture ? window(q.capture) : window_from_point(m.x, m.y));
+    bool captured = vpad || (q.capture && w);
     if (!w) return false;
     if (w->tid != q.tid) {
         if (Queue* o = find_queue(w->tid)) {

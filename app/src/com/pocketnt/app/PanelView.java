@@ -1461,7 +1461,7 @@ final class PanelView extends View {
     private int mThreeMax;
     private long mTwoDownTime, mThreeDownTime;
     private float mDownX, mDownY, mLastX, mLastY, mSpan, mSpan0;
-    private boolean mMoved, mDragHeld, mVbSideways, mSecondTapPending;
+    private boolean mMoved, mDragHeld, mVbSideways, mSecondTapPending, mTap1Pending, mTap1AlreadySent;
     private long mLastTapTime;
     private float mLastTapX, mLastTapY;
     private final Runnable mPendingClick = this::flushPendingClick;
@@ -1496,6 +1496,8 @@ final class PanelView extends View {
         mDoing = M_NONE;
         mLastTapTime = 0;
         mSecondTapPending = false;
+        mTap1Pending = false;
+        mTap1AlreadySent = false;
         mouseTouching = false;
         if (on) {
             hardwarePointer = false;
@@ -1719,14 +1721,15 @@ final class PanelView extends View {
     }
 
     private void flushPendingClick() {
-        if (mLastTapTime == 0) return;
-        mLastTapTime = 0;
+        if (!mTap1Pending) return;
+        mTap1Pending = false;
         clickAtCursor(MB_LEFT);
     }
 
     private void engageDragHoldLock() {
         if (mDoing != M_ONE || !mSecondTapPending || mDragHeld) return;
         mSecondTapPending = false;
+        mTap1AlreadySent = false;
         mDragHeld = true;
         virtualButtons |= MB_LEFT;
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
@@ -1739,6 +1742,8 @@ final class PanelView extends View {
         removeCallbacks(mDragHoldLock);
         mLastTapTime = 0;
         mSecondTapPending = false;
+        mTap1Pending = false;
+        mTap1AlreadySent = false;
         if (virtualButtons != 0) {
             virtualButtons = 0;
             if (link != null && cursorX >= 0 && cursorY >= 0) {
@@ -1761,6 +1766,7 @@ final class PanelView extends View {
         }
         mDragHeld = false;
         mSecondTapPending = false;
+        mTap1AlreadySent = false;
     }
 
     /** A finger on the desktop with the mouse on: a Windows Precision Touchpad for the pointer. */
@@ -1795,19 +1801,26 @@ final class PanelView extends View {
                 mMoved = false;
                 mDragHeld = false;
                 mSecondTapPending = false;
+                mTap1AlreadySent = false;
                 mDoing = M_ONE;
                 removeCallbacks(mDragHoldLock);
-                // Windows Precision Touchpad: Tap 1's click is deferred briefly so Tap 2 + hold/drag
-                // cleanly becomes a single left-button drag (never triggering a double-click!).
+                // Windows Precision Touchpad: Tap 1's click is deferred briefly (240ms) while the double-tap
+                // window stays open (450ms) so even slow tap-tap-and-hold cleanly latches left-button drag,
+                // whereas a quick tap-tap without hold fires a normal double-click.
                 long now = e.getEventTime();
-                if (mLastTapTime != 0 && now - mLastTapTime <= 280 && Math.hypot(x - mLastTapX, y - mLastTapY) < dp(56)) {
+                if (mLastTapTime != 0 && now - mLastTapTime <= 450 && Math.hypot(x - mLastTapX, y - mLastTapY) < dp(72)) {
                     removeCallbacks(mPendingClick);
+                    mTap1AlreadySent = !mTap1Pending;
+                    mTap1Pending = false;
                     mLastTapTime = 0;
                     mSecondTapPending = true;
-                    postDelayed(mDragHoldLock, 170);
-                } else if (mLastTapTime != 0) {
-                    removeCallbacks(mPendingClick);
-                    flushPendingClick();
+                    postDelayed(mDragHoldLock, 160);
+                } else {
+                    if (mTap1Pending) {
+                        removeCallbacks(mPendingClick);
+                        flushPendingClick();
+                    }
+                    mLastTapTime = 0;
                 }
                 sendCursor();
                 invalidate();
@@ -1818,6 +1831,8 @@ final class PanelView extends View {
                 removeCallbacks(mDragHoldLock);
                 mLastTapTime = 0;
                 mSecondTapPending = false;
+                mTap1Pending = false;
+                mTap1AlreadySent = false;
                 if (e.getPointerCount() >= 3) {
                     if (mDragHeld) releaseDrag();
                     if (externalTouchpad || zoom <= 1.01f) {
@@ -1877,12 +1892,14 @@ final class PanelView extends View {
                 if (mDoing == M_ONE) {
                     float x = e.getX(), y = e.getY();
                     float dx = x - mLastX, dy = y - mLastY;
-                    if (!mMoved && Math.hypot(x - mDownX, y - mDownY) > dp(3)) {
+                    float thresh = mDragHeld ? dp(1.5f) : dp(3);
+                    if (!mMoved && Math.hypot(x - mDownX, y - mDownY) > thresh) {
                         mMoved = true;
                         if (mSecondTapPending) {
                             // Tap 2 started sliding: engage pure left-button drag immediately (no double-click!).
                             removeCallbacks(mDragHoldLock);
                             mSecondTapPending = false;
+                            mTap1AlreadySent = false;
                             mDragHeld = true;
                             virtualButtons |= MB_LEFT;
                             sendCursor();
@@ -1927,17 +1944,21 @@ final class PanelView extends View {
                     if (mDragHeld) {
                         releaseDrag();
                     } else if (mSecondTapPending) {
-                        // Tap 2 lifted quickly without dragging -> clean Windows double-click!
+                        // Tap 2 lifted quickly without holding or dragging -> clean Windows double-click!
+                        boolean sent1 = mTap1AlreadySent;
                         mSecondTapPending = false;
-                        clickAtCursor(MB_LEFT);
+                        mTap1AlreadySent = false;
+                        if (!sent1) clickAtCursor(MB_LEFT);
                         clickAtCursor(MB_LEFT);
                     } else if (!mMoved) {
-                        // Quick single tap -> defer briefly to allow double-tap-and-drag without double-click conflict.
-                        if (e.getEventTime() - e.getDownTime() <= 300) {
+                        // Single tap -> defer briefly so quick tap-tap-and-hold never triggers double-click,
+                        // while keeping mLastTapTime alive for slower tap-tap-and-hold.
+                        if (e.getEventTime() - e.getDownTime() <= 400) {
                             mLastTapTime = e.getEventTime();
                             mLastTapX = e.getX();
                             mLastTapY = e.getY();
-                            postDelayed(mPendingClick, 210);
+                            mTap1Pending = true;
+                            postDelayed(mPendingClick, 240);
                         } else {
                             mLastTapTime = 0;
                         }
@@ -1949,6 +1970,7 @@ final class PanelView extends View {
                 mThreeMax = 0;
                 mDragHeld = false;
                 mSecondTapPending = false;
+                mTap1AlreadySent = false;
                 mouseTouching = false;
                 if (externalTouchpad) {
                     padTouching = false;
@@ -1961,6 +1983,8 @@ final class PanelView extends View {
                 releaseDrag();
                 mLastTapTime = 0;
                 mSecondTapPending = false;
+                mTap1Pending = false;
+                mTap1AlreadySent = false;
                 mDoing = M_NONE;
                 mThreeMax = 0;
                 mDragHeld = false;

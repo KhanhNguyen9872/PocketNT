@@ -277,10 +277,11 @@ static int g_pad_mode = 0;  // 0: idle, 1: moving window, 2: moving virtual curs
 static POINT g_drag_origin{}, g_drag_last{};
 static bool g_pad_moved = false;
 static int g_pad_hot = 0;   // 1: close, 2: left btn, 3: right btn, 4: android mouse mode
-static ULONGLONG g_pad_opened, g_last_tap_at;
+static ULONGLONG g_pad_opened, g_last_tap_at, g_pad_down_at;
 static HWND g_vhover_wnd = nullptr;
 static bool g_pad_drag_lock = false, g_pad_hold_fired = false, g_btn_down_left = false, g_btn_down_right = false;
-static constexpr UINT_PTR kPadSlide = 2, kPadHover = 3, kPadHold = 4, kPadTop = 5;
+static bool g_tap1_pending = false, g_second_tap_pending = false, g_tap1_already_sent = false;
+static constexpr UINT_PTR kPadSlide = 2, kPadHover = 3, kPadHold = 4, kPadTop = 5, kPadTapFlush = 6, kPadDragLock = 7;
 
 static bool pt_in_poly(float x, float y, const float (*poly)[2], int n) {
     bool inside = false;
@@ -382,8 +383,8 @@ static void sync_real_cursor(bool send_move) {
         INPUT in{};
         in.type = INPUT_MOUSE;
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        in.mi.dx = MulDiv(g_vcur.x, 65535, std::max(1, sw - 1));
-        in.mi.dy = MulDiv(g_vcur.y, 65535, std::max(1, sh - 1));
+        in.mi.dx = std::clamp<LONG>(static_cast<LONG>((static_cast<long long>(g_vcur.x) * 65536 + sw - 1) / sw), 0, 65535);
+        in.mi.dy = std::clamp<LONG>(static_cast<LONG>((static_cast<long long>(g_vcur.y) * 65536 + sh - 1) / sh), 0, 65535);
         SendInput(1, &in, sizeof(INPUT));
     }
     if (g_pad_shown) move_vptr();
@@ -525,6 +526,8 @@ void hide_touchpad() {
     if (g_pad_drag_lock || g_btn_down_left) send_button(false, false);
     if (g_btn_down_right) send_button(true, false);
     g_pad_drag_lock = g_pad_hold_fired = g_btn_down_left = g_btn_down_right = false;
+    g_tap1_pending = g_second_tap_pending = g_tap1_already_sent = false;
+    g_last_tap_at = 0;
     g_pad_shown = false;
     g_pad_mode = 0;
     g_pad_hot = 0;
@@ -535,6 +538,8 @@ void hide_touchpad() {
         KillTimer(g_pad, kPadHover);
         KillTimer(g_pad, kPadHold);
         KillTimer(g_pad, kPadTop);
+        KillTimer(g_pad, kPadTapFlush);
+        KillTimer(g_pad, kPadDragLock);
         ShowWindow(g_pad, SW_HIDE);
     }
     if (g_vptr) ShowWindow(g_vptr, SW_HIDE);
@@ -567,62 +572,98 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == kPadHold && g_pad_shown) {
                 KillTimer(w, kPadHold);
-                if (g_pad_mode == 2 && !g_pad_moved && !g_pad_drag_lock) {
+                if (g_pad_mode == 2 && !g_pad_moved && !g_pad_drag_lock && !g_second_tap_pending) {
                     g_pad_hold_fired = true;
                     g_pad_mode = 0;
-                    ReleaseCapture();  // release capture before right-click so target receives it cleanly
+                    if (GetCapture() == w) ReleaseCapture();
                     send_click(true);  // press-and-hold on touchpad surface triggers right-click
+                }
+            }
+            if (wp == kPadTapFlush && g_pad_shown) {
+                KillTimer(w, kPadTapFlush);
+                if (g_tap1_pending) {
+                    g_tap1_pending = false;
+                    send_click(false);
+                }
+            }
+            if (wp == kPadDragLock && g_pad_shown) {
+                KillTimer(w, kPadDragLock);
+                if (g_pad_mode == 2 && g_second_tap_pending && !g_pad_drag_lock) {
+                    g_second_tap_pending = false;
+                    g_tap1_already_sent = false;
+                    g_pad_drag_lock = true;
+                    send_button(false, true);  // double-tap + hold latches drag even before moving
                 }
             }
             if (wp == kPadTop && g_pad_shown) move_vptr();
             return 0;
         case WM_CAPTURECHANGED:
             KillTimer(w, kPadHold);
+            KillTimer(w, kPadTapFlush);
+            KillTimer(w, kPadDragLock);
             g_pad_mode = 0;
             g_btn_down_left = false;
             g_btn_down_right = false;
             g_pad_drag_lock = false;
+            g_tap1_pending = false;
+            g_second_tap_pending = false;
+            g_tap1_already_sent = false;
             return 0;
+        case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN: {
             RECT xr = pad_close(), ab = pad_android_btn(), hdr = pad_header(), surf = pad_surface(), sc = pad_scroll();
             RECT lb = pad_left_btn(), rb = pad_right_btn();
             if (PtInRect(&xr, p) || (status::has_android() && PtInRect(&ab, p))) return 0;
             if (PtInRect(&lb, p)) {
+                KillTimer(w, kPadTapFlush);
+                g_tap1_pending = false;
+                g_last_tap_at = 0;
                 g_btn_down_left = true;
                 g_pad_hot = 2;
                 send_button(false, true);
                 draw_pad();
-                SetCapture(w);
                 return 0;
             }
             if (PtInRect(&rb, p)) {
+                KillTimer(w, kPadTapFlush);
+                g_tap1_pending = false;
+                g_last_tap_at = 0;
                 g_btn_down_right = true;
                 g_pad_hot = 3;
                 send_button(true, true);
                 draw_pad();
-                SetCapture(w);
                 return 0;
             }
             g_pad_moved = false;
             g_pad_hold_fired = false;
+            g_second_tap_pending = false;
+            g_tap1_already_sent = false;
+            g_pad_down_at = GetTickCount64();
             g_drag_origin = g_drag_last = Canvas::on_screen(w, p);
             if (PtInRect(&hdr, p)) {
                 g_pad_mode = 1;
-                SetCapture(w);
             } else if (PtInRect(&surf, p)) {
                 g_pad_mode = 2;
-                // Double-tap-and-drag: touching down quickly after a tap enters left-button drag lock!
-                if (GetTickCount64() - g_last_tap_at <= 450) {
-                    g_pad_drag_lock = true;
+                KillTimer(w, kPadDragLock);
+                // Precision Touchpad double-tap: hold or slide on tap 2 -> drag (even slow), quick lift -> double-click.
+                if (g_last_tap_at != 0 && g_pad_down_at - g_last_tap_at <= 450) {
+                    KillTimer(w, kPadTapFlush);
+                    g_tap1_already_sent = !g_tap1_pending;
+                    g_tap1_pending = false;
                     g_last_tap_at = 0;
-                    send_button(false, true);
+                    g_second_tap_pending = true;
+                    SetTimer(w, kPadDragLock, 160, nullptr);
                 } else {
+                    if (g_tap1_pending) {
+                        KillTimer(w, kPadTapFlush);
+                        g_tap1_pending = false;
+                        send_click(false);
+                    }
+                    g_last_tap_at = 0;
                     SetTimer(w, kPadHold, 450, nullptr);
                 }
-                SetCapture(w);
             } else if (PtInRect(&sc, p)) {
                 g_pad_mode = 3;
-                SetCapture(w);
             }
             return 0;
         }
@@ -630,9 +671,17 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_pad_mode != 0) {
                 POINT sp = Canvas::on_screen(w, p);
                 int dx = sp.x - g_drag_last.x, dy = sp.y - g_drag_last.y;
-                if (std::abs(sp.x - g_drag_origin.x) > px(4) || std::abs(sp.y - g_drag_origin.y) > px(4)) {
+                const int thresh = g_pad_drag_lock ? px(1) : px(4);
+                if (std::abs(sp.x - g_drag_origin.x) > thresh || std::abs(sp.y - g_drag_origin.y) > thresh) {
                     g_pad_moved = true;
                     KillTimer(w, kPadHold);
+                    if (g_pad_mode == 2 && g_second_tap_pending && !g_pad_drag_lock) {
+                        KillTimer(w, kPadDragLock);
+                        g_second_tap_pending = false;
+                        g_tap1_already_sent = false;
+                        g_pad_drag_lock = true;
+                        send_button(false, true);
+                    }
                 }
                 g_drag_last = sp;
                 if (g_pad_mode == 1) {
@@ -644,12 +693,8 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     g_vcur.x = std::clamp<int>(g_vcur.x + dx * 2, 0, sw - 1);
                     g_vcur.y = std::clamp<int>(g_vcur.y + dy * 2, 0, sh - 1);
                     draw_pad();
-                    if (g_pad_drag_lock) {
-                        sync_real_cursor(true);
-                    } else {
-                        forward_vcur_hover(false);
-                        SetTimer(w, kPadHover, 400, nullptr);
-                    }
+                    sync_real_cursor(true);
+                    if (!g_pad_drag_lock) SetTimer(w, kPadHover, 400, nullptr);
                 } else if (g_pad_mode == 3 && dy) {
                     send_wheel(-dy * 4);
                 }
@@ -673,16 +718,17 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONUP: {
             KillTimer(w, kPadHold);
+            KillTimer(w, kPadDragLock);
             if (g_btn_down_left) {
                 g_btn_down_left = false;
-                ReleaseCapture();
+                if (GetCapture() == w) ReleaseCapture();
                 send_button(false, false);
                 draw_pad();
                 return 0;
             }
             if (g_btn_down_right) {
                 g_btn_down_right = false;
-                ReleaseCapture();
+                if (GetCapture() == w) ReleaseCapture();
                 send_button(true, false);
                 draw_pad();
                 return 0;
@@ -691,11 +737,15 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             const bool moved = g_pad_moved;
             const bool held_right = g_pad_hold_fired;
             const bool drag_locked = g_pad_drag_lock;
+            const bool second_pending = g_second_tap_pending;
+            const bool tap1_sent = g_tap1_already_sent;
             g_pad_hold_fired = false;
             g_pad_drag_lock = false;
+            g_second_tap_pending = false;
+            g_tap1_already_sent = false;
             if (g_pad_mode) {
                 g_pad_mode = 0;
-                ReleaseCapture();
+                if (GetCapture() == w) ReleaseCapture();
             }
             RECT xr = pad_close(), ab = pad_android_btn();
             if (PtInRect(&xr, p)) return hide_touchpad(), 0;
@@ -704,14 +754,27 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (drag_locked) {
-                send_button(false, false);  // release double-tap-drag (or completes a double-click if not moved!)
+                send_button(false, false);  // release double-tap-and-hold drag cleanly
                 return 0;
             }
             if (mode == 2 && held_right) return 0;
+            if (mode == 2 && second_pending) {
+                // Tap 2 lifted quickly without hold or move -> clean double-click!
+                KillTimer(w, kPadHover);
+                if (!tap1_sent) send_click(false);
+                send_click(false);
+                return 0;
+            }
             if (mode == 2 && !moved) {
                 KillTimer(w, kPadHover);
-                send_click(false);
-                g_last_tap_at = GetTickCount64();
+                const ULONGLONG now = GetTickCount64();
+                if (now - g_pad_down_at <= 400) {
+                    g_tap1_pending = true;
+                    g_last_tap_at = now;
+                    SetTimer(w, kPadTapFlush, 240, nullptr);
+                } else {
+                    g_last_tap_at = 0;
+                }
                 return 0;
             }
             if (mode == 2 && moved) {
@@ -723,6 +786,10 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_RBUTTONDOWN:
             KillTimer(w, kPadHold);
+            KillTimer(w, kPadTapFlush);
+            KillTimer(w, kPadDragLock);
+            g_tap1_pending = g_second_tap_pending = g_tap1_already_sent = false;
+            g_last_tap_at = 0;
             return 0;
         case WM_RBUTTONUP: {
             KillTimer(w, kPadHold);
@@ -736,11 +803,19 @@ static LRESULT CALLBACK pad_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEWHEEL:
             KillTimer(w, kPadHold);
             KillTimer(w, kPadHover);
+            KillTimer(w, kPadTapFlush);
+            KillTimer(w, kPadDragLock);
+            g_tap1_pending = g_second_tap_pending = g_tap1_already_sent = false;
+            g_last_tap_at = 0;
             send_wheel(GET_WHEEL_DELTA_WPARAM(wp));
             return 0;
         case WM_MOUSEHWHEEL:
             KillTimer(w, kPadHold);
             KillTimer(w, kPadHover);
+            KillTimer(w, kPadTapFlush);
+            KillTimer(w, kPadDragLock);
+            g_tap1_pending = g_second_tap_pending = g_tap1_already_sent = false;
+            g_last_tap_at = 0;
             send_hwheel(GET_WHEEL_DELTA_WPARAM(wp));
             return 0;
         case WM_CLOSE: hide_touchpad(); return 0;

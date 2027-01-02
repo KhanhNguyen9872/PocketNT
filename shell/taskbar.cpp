@@ -1170,14 +1170,54 @@ static void draw_bar() {
             c.round({r.left + px(4), r.top + px(4), r.right - px(4), r.bottom - px(4)}, px(4), ui::kHover, 65);
             continue;
         }
-        if (active || hover || s.alert || pressed) back(r, s.alert ? ui::kAlert : (active || pressed) ? ui::kActive : ui::kHover);
+        const bool multi = s.windows.size() > 1;
+        const bool lit = active || hover || s.alert || pressed;
+        const bool stack_vert = layout.vert && !layout.vert_wide;
+        if (multi) {
+            RECT box = layout.vert
+                ? RECT{r.left + px(3), r.top + px(2), r.right - px(3), r.bottom - px(2)}
+                : RECT{r.left + px(2), r.top + px(3), r.right - px(2), r.bottom - px(3)};
+            const int shift = px(4);
+            RECT front = stack_vert
+                ? RECT{box.left, box.top, box.right, std::max<int>(box.top + px(12), box.bottom - shift)}
+                : RECT{box.left, box.top, std::max<int>(box.left + px(12), box.right - shift), box.bottom};
+            RECT back2 = stack_vert
+                ? RECT{box.left + px(2), box.top + shift, box.right - px(2), box.bottom}
+                : RECT{box.left + shift, box.top + px(2), box.right, box.bottom - px(2)};
+            if (s.windows.size() >= 3) {
+                RECT back3 = stack_vert
+                    ? RECT{box.left + px(4), box.top + shift + px(2), box.right - px(4), std::min<int>(r.bottom - 1, box.bottom + px(2))}
+                    : RECT{box.left + shift + px(2), box.top + px(4), std::min<int>(r.right - 1, box.right + px(2)), box.bottom - px(4)};
+                c.round(back3, px(4), ui::kBorder, lit ? 165 : 105);
+            }
+            // Peeking stacked card behind the main tile (Windows 11 multi-window stack).
+            c.round(back2, px(4), ui::kBorder, lit ? 225 : 165);
+            if (back2.right - back2.left > 2 && back2.bottom - back2.top > 2)
+                c.round({back2.left + 1, back2.top + 1, back2.right - 1, back2.bottom - 1}, px(3), ui::kHover, lit ? 205 : 120);
+            // Crisp 1px separation groove between front card and back card.
+            RECT sep = stack_vert
+                ? RECT{front.left, front.top, front.right, front.bottom + 1}
+                : RECT{front.left, front.top, front.right + 1, front.bottom};
+            c.round(sep, px(4), ui::kBar, 220);
+            // Front card surface + subtle edge highlight.
+            c.round(front, px(4), ui::kBorder, lit ? 215 : 140);
+            if (front.right - front.left > 2 && front.bottom - front.top > 2) {
+                RECT inner{front.left + 1, front.top + 1, front.right - 1, front.bottom - 1};
+                if (lit) c.round(inner, px(3), s.alert ? ui::kAlert : (active || pressed) ? ui::kActive : ui::kHover);
+                else c.round(inner, px(3), ui::kHover, 95);
+            }
+        } else if (lit) {
+            back(r, s.alert ? ui::kAlert : (active || pressed) ? ui::kActive : ui::kHover);
+        }
         draw_progress(r, s.progress_state, s.progress_val);
 
         // Publish the actual icon centre in desktop pixels, including centred and crowded layouts.
+        const int multi_dx = (multi && !stack_vert) ? -px(2) : 0;
+        const int multi_dy = (multi && stack_vert) ? -px(2) : 0;
         const int icon_cx = layout.vert_wide ? (r.left + px(22))
                             : (layout.vert ? (r.left + r.right) / 2
-                                           : (s.expanded ? r.left + px(10) + px(16) / 2 : (r.left + r.right) / 2));
-        POINT pt{icon_cx, (r.top + r.bottom) / 2};
+                                           : (s.expanded ? r.left + px(10) + px(16) / 2 : (r.left + r.right) / 2 + multi_dx));
+        POINT pt{icon_cx, (r.top + r.bottom) / 2 + multi_dy};
         if (ClientToScreen(g_window, &pt)) {
             const ULONG_PTR anchor = MAKELONG(pt.x, pt.y);
             for (Button &b : g_buttons)
@@ -1196,10 +1236,10 @@ static void draw_bar() {
             wchar_t title[128] = L"";
             if (!s.windows.empty()) title_of(s.windows[0], title);
             else if (s.pin_index >= 0) lstrcpynW(title, g_pinned[s.pin_index].name.c_str(), 128);
-            c.text(title, {ix + side + px(8), r.top, r.right - px(8), r.bottom}, ui::kText, ui::font(12));
+            c.text(title, {ix + side + px(8), r.top, r.right - px(multi ? 12 : 8), r.bottom}, ui::kText, ui::font(12));
             if (!s.windows.empty() && !s.progress_state) {
                 int len = active ? px(16) : px(6), mid = (r.top + r.bottom) / 2;
-                int px0 = g_side == Side::Right ? (r.right - px(6)) : (r.left + px(3));
+                int px0 = g_side == Side::Right ? (r.right - px(multi ? 10 : 6)) : (r.left + px(3));
                 c.round({px0, mid - len / 2, px0 + px(3), mid + len / 2}, px(1), active ? ui::kAccent : ui::kFaint);
             }
         } else if (!layout.vert && s.expanded && !s.windows.empty()) {
@@ -1210,7 +1250,7 @@ static void draw_bar() {
             c.icon(ic, x, (r.bottom - side) / 2 + pdy, side);
             wchar_t title[128];
             title_of(rw, title);
-            c.text(title, {x + side + px(8), r.top, r.right - px(8), r.bottom - px(1)}, ui::kText, ui::font(12));
+            c.text(title, {x + side + px(8), r.top, r.right - px(multi ? 12 : 8), r.bottom - px(1)}, ui::kText, ui::font(12));
             if (!s.progress_state) {
                 int len = active ? px(16) : px(6), mid = x + side / 2;  // centered directly under the icon!
                 int py = g_side == Side::Top ? r.top + px(3) : (r.bottom - px(6));
@@ -1220,20 +1260,16 @@ static void draw_bar() {
             int side = g_mouse_ui ? px(g_small ? 15 : 18) : px(g_small ? 16 : 20);
             HICON ic = (s.pin_index >= 0 && g_pinned[s.pin_index].icon) ? g_pinned[s.pin_index].icon
                        : (!s.windows.empty() ? icon_of(s.windows[0]) : nullptr);
-            c.icon(ic, (r.left + r.right - side) / 2, (r.top + r.bottom - side) / 2 + pdy, side);
+            c.icon(ic, (r.left + r.right - side) / 2 + multi_dx, (r.top + r.bottom - side) / 2 + multi_dy + pdy, side);
             if (!s.windows.empty() && !s.progress_state) {
                 if (layout.vert) {
-                    int len = active ? px(16) : px(6), mid = (r.top + r.bottom) / 2;
+                    int len = active ? px(16) : px(6), mid = (r.top + r.bottom) / 2 + multi_dy;
                     int px0 = g_side == Side::Right ? (r.right - px(5)) : (r.left + px(2));
                     c.round({px0, mid - len / 2, px0 + px(3), mid + len / 2}, px(1), active ? ui::kAccent : ui::kFaint);
-                    if (s.windows.size() > 1)
-                        c.round({r.left + px(7), r.bottom - px(3), r.right - px(7), r.bottom - px(1)}, px(1), ui::kBorder);
                 } else {
-                    int len = active ? px(16) : px(6), mid = (r.left + r.right) / 2;
+                    int len = active ? px(16) : px(6), mid = (r.left + r.right) / 2 + multi_dx;
                     int py = g_side == Side::Top ? r.top + px(2) : (r.bottom - px(5));
                     c.round({mid - len / 2, py, mid + len / 2, py + px(3)}, px(1), active ? ui::kAccent : ui::kFaint);
-                    if (s.windows.size() > 1)
-                        c.round({r.right - px(3), r.top + px(7), r.right - px(1), r.bottom - px(7)}, px(1), ui::kBorder);
                 }
             }
         }
@@ -1380,7 +1416,11 @@ static void draw_preview() {
     for (int i = 0; i < n; ++i) {
         const PreviewItem &it = g_preview_items[i];
         RECT card = preview_card_rect(i);
-        if (i == g_preview_card_hot) c.round(card, px(6), ui::kHover, 140);
+        const bool is_act = it.window == g_active && !IsIconic(it.window);
+        if (i == g_preview_card_hot) c.round(card, px(6), ui::kHover, 165);
+        else if (is_act && n > 1) c.round(card, px(6), ui::kHover, 90);
+        if (is_act && n > 1)
+            c.round({card.left + px(20), card.bottom - px(3), card.right - px(20), card.bottom - px(1)}, px(1), ui::kAccent);
 
         wchar_t title[128] = L"";
         title_of(it.window, title);
