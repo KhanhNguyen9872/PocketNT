@@ -2,6 +2,7 @@
 // clock. It also has the shell's keys.
 #include "taskbar.hpp"
 #include "files.hpp"
+#include "personalize.hpp"
 #include "programs.hpp"
 #include "search.hpp"
 #include "snap.hpp"
@@ -1667,7 +1668,7 @@ static ULONGLONG g_left_bar_at;
 
 static bool any_popup_open() {
     return start::shown() || search::shown() || status::shown() || switcher::shown() ||
-           tools::emoji_shown() || tray::overflow_shown() || tray::list_shown() ||
+           tools::emoji_shown() || personalize::shown() || tray::overflow_shown() || tray::list_shown() ||
            g_settings_shown || g_preview_shown || g_in_menu;
 }
 
@@ -2694,18 +2695,20 @@ static void draw_bar_drag(const BarLayout &layout, POINT screen_pt) {
 }
 
 static void menu(POINT at) {
-    enum { kExplorer = 1, kTasks, kRun, kSettings };
+    enum { kExplorer = 1, kTasks, kRun, kPersonalize, kSettings };
     std::vector<MenuEntry> items = {
-        {kExplorer, 0xE838, nullptr, ui::word(ui::Word::FileExplorer)},
-        {kTasks,    0xE9D9, nullptr, ui::word(ui::Word::TaskManager)},
-        {kRun,      0xE756, nullptr, ui::word(ui::Word::Run)},
+        {kExplorer,    0xE838, nullptr, ui::word(ui::Word::FileExplorer)},
+        {kTasks,       0xE9D9, nullptr, ui::word(ui::Word::TaskManager)},
+        {kRun,         0xE756, nullptr, ui::word(ui::Word::Run)},
         {0},
-        {kSettings, 0xE713, nullptr, text_of(Text::TaskbarSettings)},
+        {kPersonalize, 0xE771, nullptr, text_of(Text::Personalize)},
+        {kSettings,    0xE713, nullptr, text_of(Text::TaskbarSettings)},
     };
     switch (show_fluent_menu(std::move(items), at)) {
         case kExplorer: explorer(); break;
         case kTasks: ui::open(L"taskmgr.exe"); break;
         case kRun: ui::run_dialog(g_window); break;
+        case kPersonalize: personalize::show(); break;
         case kSettings: show_settings(); break;
     }
 }
@@ -3064,6 +3067,7 @@ static void close_popup() {
     status::hide();
     switcher::hide();
     tools::hide_emoji();
+    personalize::hide();
     hide_preview();
     hide_settings();
     close_fluent_menu();
@@ -3081,12 +3085,19 @@ static void fit_popups() {
     status::fit();
     snap::fit();
     tools::fit();
+    personalize::fit();
     ui::set_acrylic(g_window, ui::transparency_enabled());
     hide_preview();
     draw_settings();
 }
 
+static UINT g_personalize_msg;
+
 static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g_personalize_msg && msg) {
+        personalize::show();
+        return 0;
+    }
     if (msg == g_shell_hook && msg) {
         if (wp == HSHELL_TASKMAN) {
             start::toggle();
@@ -3168,6 +3179,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (POINT at; !g_peeked.empty() && GetCursorPos(&at) && WindowFromPoint(at) != w) end_peek();  // nobody told that the pointer has left
             tell_reach();
             tell_autohide();
+            wallpaper::tick();
             files::look_at_drives();
             return 0;
         case WM_DISPLAYCHANGE: {
@@ -3193,6 +3205,11 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     f(&env, TRUE);
             }
             if (wp == SPI_SETDESKWALLPAPER) wallpaper::paint(), switcher::forget_wallpaper();
+            if (lp && !lstrcmpiW(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet")) {
+                ui::load_theme();
+                fit_popups();
+                changed();
+            }
             return 0;
         case WM_HOTKEY:
             if (wp < ARRAYSIZE(kKeys)) key(kKeys[wp]);
@@ -3477,6 +3494,8 @@ static DWORD WINAPI run(void *) {
         snap::init();
         search::init();
         tools::init();
+        personalize::init();
+        g_personalize_msg = RegisterWindowMessageW(L"PocketNT.Personalize");
         g_shell_hook = RegisterWindowMessageW(L"SHELLHOOK");
         RegisterShellHookWindow(g_window);
         for (int i = 0; i < static_cast<int>(ARRAYSIZE(kKeys)); i++)

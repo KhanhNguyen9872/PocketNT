@@ -24,6 +24,7 @@ constexpr uint32_t kManyProcesses = 1u << 13;  // not Android, which ends apps w
 constexpr uint32_t kHostDesktop = 1u << 14;    // Linux/macOS desktop host (not Android)
 constexpr uint32_t kBrightnessPresent = 1u << 15;
 constexpr uint32_t kBatterySaverPresent = 1u << 16;
+constexpr uint32_t kHasAccent = 1u << 17;      // Android 12+ Material You dynamic accent color is present
 
 constexpr uint32_t kNetOffline = 0;
 constexpr uint32_t kNetWifi = 1;
@@ -36,6 +37,7 @@ struct Info {
     uint32_t net_type;
     uint32_t net_bars;    // 0..4
     uint32_t brightness;  // 0..100
+    uint32_t accent_rgb;  // 0x00RRGGBB when kHasAccent is set
     char net_detail[64];  // UTF-8: who the mobile network is of
     char bt_detail[64];   // UTF-8: the headphones or speakers that play
 };

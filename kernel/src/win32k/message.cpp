@@ -789,7 +789,7 @@ void touch_does(Window* w, u64 hit, i32 x, i32 y) {
     static const char16_t* const kHandles[] = {
         u"msctls_trackbar32", u"SysHeader32", u"ScrollBar", u"SysTabControl32", u"PntPictures",
         u"PntQuickStatus", u"PntTaskbarSettings", u"PntHiddenIcons", u"PntSwitcher",
-        u"Shell_TrayWnd", u"PntBarMenu", u"PntTouchpad", u"PntSearch",
+        u"Shell_TrayWnd", u"PntBarMenu", u"PntTouchpad", u"PntSearch", u"PntPersonalize",
     };
     bool drag = hit != 1;
     const std::u16string name = w->cls ? str(w->cls->name) : u"";
