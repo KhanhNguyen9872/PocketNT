@@ -80,13 +80,42 @@ void Canvas::round(RECT r, int radius, COLORREF color, int alpha) {
     RECT all{0, 0, width, height}, part;
     if (!pixels_ || !IntersectRect(&part, &r, &all)) return;
     const uint32_t over = pixel(color);
-    for (int y = part.top; y < part.bottom; y++)
-        for (int x = part.left; x < part.right; x++) {
-            float k = coverage(x, y, r, radius) * alpha / 255.f;
-            uint32_t &p = pixels_[y * width + x];
-            if (k >= 1) p = over;
-            else if (k > 0) p = mix(p, over, k);
+    const float fa = alpha / 255.f;
+    const int margin = std::max(0, radius) + 1;
+    const int inner_top = r.top + margin, inner_bot = r.bottom - margin;
+    const int inner_left = r.left + margin, inner_right = r.right - margin;
+    const bool has_inner_x = inner_left < inner_right;
+    const bool solid = alpha >= 255;
+    for (int y = part.top; y < part.bottom; y++) {
+        uint32_t *row = pixels_ + static_cast<size_t>(y) * width;
+        if (y >= inner_top && y < inner_bot) {
+            if (solid) {
+                std::fill(row + part.left, row + part.right, over);
+            } else {
+                for (int x = part.left; x < part.right; x++) row[x] = mix(row[x], over, fa);
+            }
+            continue;
         }
+        const int mid_l = has_inner_x ? std::clamp<int>(inner_left, part.left, part.right) : part.right;
+        const int mid_r = has_inner_x ? std::clamp<int>(inner_right, mid_l, part.right) : part.right;
+        for (int x = part.left; x < mid_l; x++) {
+            float k = coverage(x, y, r, radius) * fa;
+            if (k >= 1) row[x] = over;
+            else if (k > 0) row[x] = mix(row[x], over, k);
+        }
+        if (mid_l < mid_r) {
+            if (solid) {
+                std::fill(row + mid_l, row + mid_r, over);
+            } else {
+                for (int x = mid_l; x < mid_r; x++) row[x] = mix(row[x], over, fa);
+            }
+        }
+        for (int x = mid_r; x < part.right; x++) {
+            float k = coverage(x, y, r, radius) * fa;
+            if (k >= 1) row[x] = over;
+            else if (k > 0) row[x] = mix(row[x], over, k);
+        }
+    }
 }
 
 void Canvas::text(const wchar_t *text, RECT r, COLORREF color, HFONT font, UINT format) {
@@ -176,6 +205,14 @@ void Canvas::insert(const Canvas &from, int x, int y) {
     if (!pixels_ || !from.pixels_) return;
     if (from_right) x = width - x - from.width;
     const int bg_alpha = default_glass_alpha(ui::kPanel);
+    if (bg_alpha >= 255) {
+        for (int row = 0; row < from.height; row++) {
+            const uint32_t *in = from.pixels_ + static_cast<size_t>(row) * from.width;
+            uint32_t *out = pixels_ + static_cast<size_t>(y + row) * width + x;
+            for (int i = 0; i < from.width; i++) out[i] = 0xFF000000u | (in[i] & 0xFFFFFFu);
+        }
+        return;
+    }
     for (int row = 0; row < from.height; row++) {
         const uint32_t *in = from.pixels_ + static_cast<size_t>(row) * from.width;
         uint32_t *out = pixels_ + static_cast<size_t>(y + row) * width + x;
@@ -188,6 +225,13 @@ void Canvas::opaque(RECT r) {
     r = turned(r);
     if (!pixels_) return;
     const int bg_alpha = default_glass_alpha(ui::kPanel);
+    if (bg_alpha >= 255) {
+        for (int y = r.top; y < r.bottom; y++) {
+            uint32_t *row = pixels_ + static_cast<size_t>(y) * width;
+            for (int x = r.left; x < r.right; x++) row[x] = 0xFF000000u | (row[x] & 0xFFFFFFu);
+        }
+        return;
+    }
     for (int y = r.top; y < r.bottom; y++)
         for (int x = r.left; x < r.right; x++)
             pixels_[static_cast<size_t>(y) * width + x] = premul_frosted(pixels_[static_cast<size_t>(y) * width + x], ui::kPanel, bg_alpha);

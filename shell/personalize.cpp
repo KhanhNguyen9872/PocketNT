@@ -28,13 +28,17 @@ static bool g_shown;
 static int g_tab = 0;  // 0: Colors, 1: Background
 static int g_hover = -1;
 static int g_scroll = 0, g_content_h = 0;
-static bool g_dragging = false, g_sb_drag = false, g_sb_hover = false;
+static bool g_dragging = false, g_sb_drag = false, g_sb_hover = false, g_tracking = false;
 static int g_drag_y = 0, g_drag_scroll = 0, g_sb_grab_y = 0;
+static int g_win_x = 0, g_win_y = 0;
+static bool g_positioned = false;
 
-static std::unique_ptr<Canvas> g_frame, g_body, g_thumb;
+static std::unique_ptr<Canvas> g_frame, g_content, g_thumb;
 static int g_thumb_w = 0, g_thumb_h = 0;
 static bool g_thumb_dirty = true;
 static bool g_layout_dirty = true;
+static bool g_frame_dirty = true;
+static bool g_content_dirty = true;
 
 static constexpr wchar_t kRecentAccentsVal[] = L"RecentAccents";
 static std::vector<COLORREF> g_recent_accents;
@@ -437,22 +441,23 @@ static void draw_preview_banner(Canvas &c, RECT outer) {
     c.round({win.right - px(34), win.bottom - px(17), win.right - px(10), win.bottom - px(8)}, px(3), ui::kAccent);
 }
 
-static void draw() {
-    if (!g_shown || !g_window) return;
-    const Layout &l = current_layout();
-    if (!g_frame || g_frame->width != l.w || g_frame->height != l.h) g_frame = std::make_unique<Canvas>(l.w, l.h);
+static RECT find_hit_rect(const Layout &l, int id) {
+    for (const Hit &h : l.hits)
+        if (h.id == id) return h.r;
+    return {};
+}
+
+static bool is_header_hit(int id) {
+    return id == kClose || id == kTabColors || id == kTabBackground;
+}
+
+static void paint_frame(const Layout &l) {
+    if (!g_frame || g_frame->width != l.w || g_frame->height != l.h) {
+        g_frame = std::make_unique<Canvas>(l.w, l.h);
+        g_positioned = false;
+    }
     Canvas &c = *g_frame;
     c.fill({0, 0, l.w, l.h}, ui::kPanel);
-
-    auto find_rect = [&](int id) -> RECT {
-        for (const Hit &h : l.hits)
-            if (h.id == id) return h.r;
-        return {};
-    };
-    auto draw_card = [](Canvas &dst, RECT r) {
-        dst.round(r, px(8), ui::kBorder);
-        dst.round({r.left + 1, r.top + 1, r.right - 1, r.bottom - 1}, px(7), ui::kField);
-    };
 
     // Header breadcrumb: "Personalization > Colors / Background"
     c.symbol(0xE771, {px(14), px(10), px(38), px(40)}, ui::kAccent, 16);
@@ -462,194 +467,202 @@ static void draw() {
     // Top tab pills (Colors | Background)
     for (int t = 0; t < 2; ++t) {
         const int id = (t == 0) ? kTabColors : kTabBackground;
-        RECT tr = find_rect(id);
+        RECT tr = find_hit_rect(l, id);
         const bool sel = (g_tab == t);
         c.round(tr, px(6), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kField));
         COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
         c.text(text_of(t == 0 ? Text::Colors : Text::Background), tr, fg, ui::font(11, sel), DT_CENTER);
     }
-    RECT xr = find_rect(kClose);
+    RECT xr = find_hit_rect(l, kClose);
     if (g_hover == kClose) c.round(xr, px(6), ui::kHover);
     c.symbol(0xE711, xr, ui::kText, 11);
     c.fill({0, px(48), l.w, px(49)}, ui::kBorder);
 
-    // Scrollable body canvas (reused across hover/scroll frames)
-    const int vw = l.view.right - l.view.left, vh = l.view.bottom - l.view.top;
-    if (!g_body || g_body->width != vw || g_body->height != vh) g_body = std::make_unique<Canvas>(vw, vh);
-    Canvas &body = *g_body;
-    body.fill({0, 0, vw, vh}, ui::kPanel);
+    // Bake rounded window frame & border ONCE instead of per-scroll-pixel.
+    c.panel(px(8), ui::kBorder);
+    g_frame_dirty = false;
+}
 
-    auto shifted = [&](RECT r) {
-        OffsetRect(&r, 0, -g_scroll);
-        return r;
+static void paint_content(const Layout &l) {
+    const int vw = l.view.right - l.view.left;
+    const int ch = std::max<int>(l.view.bottom - l.view.top, l.content_h);
+    if (!g_content || g_content->width != vw || g_content->height != ch)
+        g_content = std::make_unique<Canvas>(vw, ch);
+    Canvas &body = *g_content;
+    body.fill({0, 0, vw, ch}, ui::kPanel);
+
+    auto draw_card = [](Canvas &dst, RECT r) {
+        dst.round(r, px(8), ui::kBorder);
+        dst.round({r.left + 1, r.top + 1, r.right - 1, r.bottom - 1}, px(7), ui::kField);
     };
 
     // Preview banner
-    {
-        RECT pr = shifted(l.preview_card);
-        if (pr.bottom > 0 && pr.top < vh) draw_preview_banner(body, pr);
-    }
+    draw_preview_banner(body, l.preview_card);
 
     if (g_tab == 0) {
         // Card 1: Choose your mode
-        RECT mc = shifted(l.mode_card);
-        if (mc.bottom > 0 && mc.top < vh) {
-            draw_card(body, mc);
-            body.symbol(0xE790, {mc.left + px(12), mc.top, mc.left + px(38), mc.bottom}, ui::kText, 15);
-            body.text(text_of(Text::ChooseMode), {mc.left + px(44), mc.top, mc.right - px(164), mc.bottom}, ui::kText, ui::font(12));
-            const bool light = ui::is_light_theme();
-            for (int i = 0; i < 2; ++i) {
-                const int id = (i == 0) ? kThemeDark : kThemeLight;
-                const bool sel = (i == 0) ? !light : light;
-                RECT br = shifted(find_rect(id));
-                body.round(br, px(5), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
-                COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
-                body.text(text_of(i == 0 ? Text::ModeDark : Text::ModeLight), br, fg, ui::font(11, sel), DT_CENTER);
-            }
+        RECT mc = l.mode_card;
+        draw_card(body, mc);
+        body.symbol(0xE790, {mc.left + px(12), mc.top, mc.left + px(38), mc.bottom}, ui::kText, 15);
+        body.text(text_of(Text::ChooseMode), {mc.left + px(44), mc.top, mc.right - px(164), mc.bottom}, ui::kText, ui::font(12));
+        const bool light = ui::is_light_theme();
+        for (int i = 0; i < 2; ++i) {
+            const int id = (i == 0) ? kThemeDark : kThemeLight;
+            const bool sel = (i == 0) ? !light : light;
+            RECT br = find_hit_rect(l, id);
+            body.round(br, px(5), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
+            COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
+            body.text(text_of(i == 0 ? Text::ModeDark : Text::ModeLight), br, fg, ui::font(11, sel), DT_CENTER);
         }
 
         // Card 2: Transparency effects
-        RECT tc = shifted(l.transp_card);
-        if (tc.bottom > 0 && tc.top < vh) {
-            draw_card(body, tc);
-            if (g_hover == kToggleTransparency) body.round({tc.left + 1, tc.top + 1, tc.right - 1, tc.bottom - 1}, px(7), ui::kHover);
-            body.symbol(0xEF20, {tc.left + px(12), tc.top, tc.left + px(38), tc.bottom}, ui::kText, 15);
-            body.text(text_of(Text::TransparencyEffects), {tc.left + px(44), tc.top, tc.right - px(108), tc.bottom}, ui::kText, ui::font(12));
-            draw_toggle(body, tc, ui::transparency_enabled());
-        }
+        RECT tc = l.transp_card;
+        draw_card(body, tc);
+        if (g_hover == kToggleTransparency) body.round({tc.left + 1, tc.top + 1, tc.right - 1, tc.bottom - 1}, px(7), ui::kHover);
+        body.symbol(0xEF20, {tc.left + px(12), tc.top, tc.left + px(38), tc.bottom}, ui::kText, 15);
+        body.text(text_of(Text::TransparencyEffects), {tc.left + px(44), tc.top, tc.right - px(108), tc.bottom}, ui::kText, ui::font(12));
+        draw_toggle(body, tc, ui::transparency_enabled());
 
         // Card 3: Accent color
-        RECT ac = shifted(l.accent_card);
-        if (ac.bottom > 0 && ac.top < vh) {
-            draw_card(body, ac);
-            body.symbol(0xE790, {ac.left + px(12), ac.top + px(6), ac.left + px(38), ac.top + px(42)}, ui::kText, 15);
-            body.text(text_of(Text::AccentColor), {ac.left + px(44), ac.top + px(6), ac.left + px(180), ac.top + px(42)}, ui::kText, ui::font(12, true));
+        RECT ac = l.accent_card;
+        draw_card(body, ac);
+        body.symbol(0xE790, {ac.left + px(12), ac.top + px(6), ac.left + px(38), ac.top + px(42)}, ui::kText, 15);
+        body.text(text_of(Text::AccentColor), {ac.left + px(44), ac.top + px(6), ac.left + px(180), ac.top + px(42)}, ui::kText, ui::font(12, true));
 
-            const ui::AccentMode am = ui::accent_mode();
-            auto draw_mode_btn = [&](int id, bool sel, const wchar_t *lbl, COLORREF dot = CLR_INVALID) {
-                RECT br = shifted(find_rect(id));
-                if (br.right <= br.left) return;
-                body.round(br, px(5), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
-                if (!sel && dot != CLR_INVALID)
-                    body.round({br.left + px(6), (br.top + br.bottom - px(10)) / 2, br.left + px(16), (br.top + br.bottom + px(10)) / 2}, px(5), dot);
-                COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
-                body.text(lbl, {br.left + (!sel && dot != CLR_INVALID ? px(18) : px(4)), br.top, br.right - px(4), br.bottom}, fg, ui::font(11, sel), DT_CENTER);
-            };
-            draw_mode_btn(kAccentModeManual, am == ui::AccentMode::Custom, text_of(Text::AccentManual));
-            draw_mode_btn(kAccentModeAuto, am == ui::AccentMode::Default, text_of(Text::AccentAuto));
-            if (const COLORREF aac = ui::android_accent(); aac != CLR_INVALID)
-                draw_mode_btn(kAccentModeAndroid, am == ui::AccentMode::Android, text_of(Text::FollowAndroid), aac);
+        const ui::AccentMode am = ui::accent_mode();
+        auto draw_mode_btn = [&](int id, bool sel, const wchar_t *lbl, COLORREF dot = CLR_INVALID) {
+            RECT br = find_hit_rect(l, id);
+            if (br.right <= br.left) return;
+            body.round(br, px(5), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
+            if (!sel && dot != CLR_INVALID)
+                body.round({br.left + px(6), (br.top + br.bottom - px(10)) / 2, br.left + px(16), (br.top + br.bottom + px(10)) / 2}, px(5), dot);
+            COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
+            body.text(lbl, {br.left + (!sel && dot != CLR_INVALID ? px(18) : px(4)), br.top, br.right - px(4), br.bottom}, fg, ui::font(11, sel), DT_CENTER);
+        };
+        draw_mode_btn(kAccentModeManual, am == ui::AccentMode::Custom, text_of(Text::AccentManual));
+        draw_mode_btn(kAccentModeAuto, am == ui::AccentMode::Default, text_of(Text::AccentAuto));
+        if (const COLORREF aac = ui::android_accent(); aac != CLR_INVALID)
+            draw_mode_btn(kAccentModeAndroid, am == ui::AccentMode::Android, text_of(Text::FollowAndroid), aac);
 
-            body.fill({ac.left + px(12), ac.top + px(46), ac.right - px(12), ac.top + px(47)}, ui::kBorder);
+        body.fill({ac.left + px(12), ac.top + px(46), ac.right - px(12), ac.top + px(47)}, ui::kBorder);
 
-            // Recent colors
-            body.text(text_of(Text::RecentColors), {ac.left + px(14), l.y_recent_lbl - g_scroll, ac.right - px(14), l.y_recent_lbl - g_scroll + px(20)}, ui::kFaint, ui::font(11));
-            const COLORREF active_col = ui::kAccent;
-            const int rcnt = std::min<int>(5, static_cast<int>(g_recent_accents.size()));
-            for (int i = 0; i < rcnt; ++i) {
-                RECT sr = shifted(find_rect(kRecentBase + i));
-                if (sr.bottom > 0 && sr.top < vh)
-                    draw_swatch(body, sr, g_recent_accents[i], am == ui::AccentMode::Custom && g_recent_accents[i] == active_col, g_hover == kRecentBase + i);
-            }
-
-            // 48 Windows colors
-            body.text(text_of(Text::WindowsColors), {ac.left + px(14), l.y_win_lbl - g_scroll, ac.right - px(14), l.y_win_lbl - g_scroll + px(20)}, ui::kFaint, ui::font(11));
-            for (int i = 0; i < 48; ++i) {
-                RECT sr = shifted(find_rect(kWinColorBase + i));
-                if (sr.bottom > 0 && sr.top < vh)
-                    draw_swatch(body, sr, kWindowsColors[i], am == ui::AccentMode::Custom && kWindowsColors[i] == active_col, g_hover == kWinColorBase + i);
-            }
-
-            // Custom colors row
-            RECT cr = shifted(l.custom_row);
-            body.fill({cr.left + px(12), cr.top, cr.right - px(12), cr.top + 1}, ui::kBorder);
-            body.text(text_of(Text::CustomColors), {cr.left + px(14), cr.top, cr.right - px(126), cr.bottom}, ui::kText, ui::font(12));
-            RECT vbtn = shifted(find_rect(kCustomAccentBtn));
-            body.round(vbtn, px(5), ui::kBorder);
-            body.round({vbtn.left + 1, vbtn.top + 1, vbtn.right - 1, vbtn.bottom - 1}, px(4), g_hover == kCustomAccentBtn ? ui::kHover : ui::kPanel);
-            body.text(text_of(Text::ViewColors), vbtn, ui::kText, ui::font(11), DT_CENTER);
-
-            // Show accent on Start and taskbar
-            RECT sh = shifted(l.shell_row);
-            body.fill({sh.left + px(12), sh.top, sh.right - px(12), sh.top + 1}, ui::kBorder);
-            if (g_hover == kToggleAccentShell) body.round({sh.left + 2, sh.top + 2, sh.right - 2, sh.bottom - 2}, px(5), ui::kHover);
-            body.text(text_of(Text::AccentOnShell), {sh.left + px(14), sh.top, sh.right - px(108), sh.bottom}, ui::kText, ui::font(12));
-            draw_toggle(body, sh, ui::accent_on_surfaces());
-
-            // Show accent on title bars and window borders
-            RECT tt = shifted(l.titles_row);
-            body.fill({tt.left + px(12), tt.top, tt.right - px(12), tt.top + 1}, ui::kBorder);
-            if (g_hover == kToggleAccentTitles) body.round({tt.left + 2, tt.top + 2, tt.right - 2, tt.bottom - 2}, px(5), ui::kHover);
-            body.text(text_of(Text::AccentOnTitles), {tt.left + px(14), tt.top, tt.right - px(108), tt.bottom}, ui::kText, ui::font(12));
-            draw_toggle(body, tt, ui::accent_on_titles());
+        // Recent colors
+        body.text(text_of(Text::RecentColors), {ac.left + px(14), l.y_recent_lbl, ac.right - px(14), l.y_recent_lbl + px(20)}, ui::kFaint, ui::font(11));
+        const COLORREF active_col = ui::kAccent;
+        const int rcnt = std::min<int>(5, static_cast<int>(g_recent_accents.size()));
+        for (int i = 0; i < rcnt; ++i) {
+            RECT sr = find_hit_rect(l, kRecentBase + i);
+            draw_swatch(body, sr, g_recent_accents[i], am == ui::AccentMode::Custom && g_recent_accents[i] == active_col, g_hover == kRecentBase + i);
         }
+
+        // 48 Windows colors
+        body.text(text_of(Text::WindowsColors), {ac.left + px(14), l.y_win_lbl, ac.right - px(14), l.y_win_lbl + px(20)}, ui::kFaint, ui::font(11));
+        for (int i = 0; i < 48; ++i) {
+            RECT sr = find_hit_rect(l, kWinColorBase + i);
+            draw_swatch(body, sr, kWindowsColors[i], am == ui::AccentMode::Custom && kWindowsColors[i] == active_col, g_hover == kWinColorBase + i);
+        }
+
+        // Custom colors row
+        RECT cr = l.custom_row;
+        body.fill({cr.left + px(12), cr.top, cr.right - px(12), cr.top + 1}, ui::kBorder);
+        body.text(text_of(Text::CustomColors), {cr.left + px(14), cr.top, cr.right - px(126), cr.bottom}, ui::kText, ui::font(12));
+        RECT vbtn = find_hit_rect(l, kCustomAccentBtn);
+        body.round(vbtn, px(5), ui::kBorder);
+        body.round({vbtn.left + 1, vbtn.top + 1, vbtn.right - 1, vbtn.bottom - 1}, px(4), g_hover == kCustomAccentBtn ? ui::kHover : ui::kPanel);
+        body.text(text_of(Text::ViewColors), vbtn, ui::kText, ui::font(11), DT_CENTER);
+
+        // Show accent on Start and taskbar
+        RECT sh = l.shell_row;
+        body.fill({sh.left + px(12), sh.top, sh.right - px(12), sh.top + 1}, ui::kBorder);
+        if (g_hover == kToggleAccentShell) body.round({sh.left + 2, sh.top + 2, sh.right - 2, sh.bottom - 2}, px(5), ui::kHover);
+        body.text(text_of(Text::AccentOnShell), {sh.left + px(14), sh.top, sh.right - px(108), sh.bottom}, ui::kText, ui::font(12));
+        draw_toggle(body, sh, ui::accent_on_surfaces());
+
+        // Show accent on title bars and window borders
+        RECT tt = l.titles_row;
+        body.fill({tt.left + px(12), tt.top, tt.right - px(12), tt.top + 1}, ui::kBorder);
+        if (g_hover == kToggleAccentTitles) body.round({tt.left + 2, tt.top + 2, tt.right - 2, tt.bottom - 2}, px(5), ui::kHover);
+        body.text(text_of(Text::AccentOnTitles), {tt.left + px(14), tt.top, tt.right - px(108), tt.bottom}, ui::kText, ui::font(12));
+        draw_toggle(body, tt, ui::accent_on_titles());
     } else {
         // Background tab
-        RECT bc = shifted(l.bg_card);
-        if (bc.bottom > 0 && bc.top < vh) {
-            draw_card(body, bc);
-            body.text(text_of(Text::Background), {bc.left + px(14), l.y_bg_label - g_scroll, bc.right - px(14), l.y_bg_label - g_scroll + px(22)}, ui::kText, ui::font(12, true));
+        RECT bc = l.bg_card;
+        draw_card(body, bc);
+        body.text(text_of(Text::Background), {bc.left + px(14), l.y_bg_label, bc.right - px(14), l.y_bg_label + px(22)}, ui::kText, ui::font(12, true));
 
-            static const Text kModeLabels[3] = {Text::Picture, Text::SolidColor, Text::Slideshow};
-            const wallpaper::Mode m = wallpaper::mode();
-            for (int i = 0; i < 3; ++i) {
-                const int id = kModePicture + i;
-                RECT rr = shifted(find_rect(id));
-                const bool sel = static_cast<int>(m) == i;
-                body.round(rr, px(6), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
-                COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
-                body.text(text_of(kModeLabels[i]), rr, fg, ui::font(11, sel), DT_CENTER);
+        static const Text kModeLabels[3] = {Text::Picture, Text::SolidColor, Text::Slideshow};
+        const wallpaper::Mode m = wallpaper::mode();
+        for (int i = 0; i < 3; ++i) {
+            const int id = kModePicture + i;
+            RECT rr = find_hit_rect(l, id);
+            const bool sel = static_cast<int>(m) == i;
+            body.round(rr, px(6), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
+            COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
+            body.text(text_of(kModeLabels[i]), rr, fg, ui::font(11, sel), DT_CENTER);
+        }
+
+        if (m == wallpaper::Mode::Picture) {
+            std::wstring p = wallpaper::picture_path();
+            const wchar_t *fn = PathFindFileNameW(p.c_str());
+            body.text(fn && *fn ? fn : p.c_str(), l.bg_info, ui::kFaint, ui::font(11));
+            RECT br = find_hit_rect(l, kPickPicture);
+            body.round(br, px(6), ui::kBorder);
+            body.round({br.left + 1, br.top + 1, br.right - 1, br.bottom - 1}, px(5), g_hover == kPickPicture ? ui::kHover : ui::kPanel);
+            body.text(text_of(Text::ChoosePicture), br, ui::kText, ui::font(12), DT_CENTER);
+        } else if (m == wallpaper::Mode::Solid) {
+            body.text(text_of(Text::SolidColor), {bc.left + px(14), l.y_solid_lbl, bc.right - px(14), l.y_solid_lbl + px(20)}, ui::kFaint, ui::font(11));
+            const COLORREF cur = wallpaper::solid_color();
+            for (int i = 0; i < 24; ++i) {
+                RECT sr = find_hit_rect(l, kSolidBase + i);
+                draw_swatch(body, sr, kSolidSwatches[i], kSolidSwatches[i] == cur, g_hover == kSolidBase + i);
             }
-
-            if (m == wallpaper::Mode::Picture) {
-                std::wstring p = wallpaper::picture_path();
-                const wchar_t *fn = PathFindFileNameW(p.c_str());
-                body.text(fn && *fn ? fn : p.c_str(), shifted(l.bg_info), ui::kFaint, ui::font(11));
-                RECT br = shifted(find_rect(kPickPicture));
-                body.round(br, px(6), ui::kBorder);
-                body.round({br.left + 1, br.top + 1, br.right - 1, br.bottom - 1}, px(5), g_hover == kPickPicture ? ui::kHover : ui::kPanel);
-                body.text(text_of(Text::ChoosePicture), br, ui::kText, ui::font(12), DT_CENTER);
-            } else if (m == wallpaper::Mode::Solid) {
-                body.text(text_of(Text::SolidColor), {bc.left + px(14), l.y_solid_lbl - g_scroll, bc.right - px(14), l.y_solid_lbl - g_scroll + px(20)}, ui::kFaint, ui::font(11));
-                const COLORREF cur = wallpaper::solid_color();
-                for (int i = 0; i < 24; ++i) {
-                    RECT sr = shifted(find_rect(kSolidBase + i));
-                    if (sr.bottom > 0 && sr.top < vh)
-                        draw_swatch(body, sr, kSolidSwatches[i], kSolidSwatches[i] == cur, g_hover == kSolidBase + i);
-                }
-                RECT cr = shifted(l.custom_row);
-                body.fill({cr.left + px(12), cr.top, cr.right - px(12), cr.top + 1}, ui::kBorder);
-                body.text(text_of(Text::CustomColors), {cr.left + px(14), cr.top, cr.right - px(126), cr.bottom}, ui::kText, ui::font(12));
-                RECT vbtn = shifted(find_rect(kCustomSolidBtn));
-                body.round(vbtn, px(5), ui::kBorder);
-                body.round({vbtn.left + 1, vbtn.top + 1, vbtn.right - 1, vbtn.bottom - 1}, px(4), g_hover == kCustomSolidBtn ? ui::kHover : ui::kPanel);
-                body.text(text_of(Text::ViewColors), vbtn, ui::kText, ui::font(11), DT_CENTER);
-            } else {
-                std::wstring folder = wallpaper::slideshow_folder();
-                body.text(folder.c_str(), shifted(l.bg_info), ui::kFaint, ui::font(11));
-                RECT fr = shifted(find_rect(kPickFolder)), nr = shifted(find_rect(kNextSlide));
-                body.round(fr, px(6), g_hover == kPickFolder ? ui::kHover : ui::kPanel);
-                body.text(text_of(Text::ChooseFolder), fr, ui::kText, ui::font(11), DT_CENTER);
-                body.round(nr, px(6), g_hover == kNextSlide ? ui::kHover : ui::kPanel);
-                body.text(text_of(Text::NextBackground), nr, ui::kText, ui::font(11), DT_CENTER);
-                const int cur_min = wallpaper::slideshow_minutes();
-                for (int i = 0; i < 4; ++i) {
-                    const int id = kIntervalBase + i;
-                    RECT ir = shifted(find_rect(id));
-                    const bool sel = cur_min == kIntervals[i];
-                    body.round(ir, px(6), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
-                    wchar_t buf[32];
-                    wsprintfW(buf, L"%d %s", kIntervals[i], text_of(Text::MinutesShort));
-                    COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
-                    body.text(buf, ir, fg, ui::font(11, sel), DT_CENTER);
-                }
+            RECT cr = l.custom_row;
+            body.fill({cr.left + px(12), cr.top, cr.right - px(12), cr.top + 1}, ui::kBorder);
+            body.text(text_of(Text::CustomColors), {cr.left + px(14), cr.top, cr.right - px(126), cr.bottom}, ui::kText, ui::font(12));
+            RECT vbtn = find_hit_rect(l, kCustomSolidBtn);
+            body.round(vbtn, px(5), ui::kBorder);
+            body.round({vbtn.left + 1, vbtn.top + 1, vbtn.right - 1, vbtn.bottom - 1}, px(4), g_hover == kCustomSolidBtn ? ui::kHover : ui::kPanel);
+            body.text(text_of(Text::ViewColors), vbtn, ui::kText, ui::font(11), DT_CENTER);
+        } else {
+            std::wstring folder = wallpaper::slideshow_folder();
+            body.text(folder.c_str(), l.bg_info, ui::kFaint, ui::font(11));
+            RECT fr = find_hit_rect(l, kPickFolder), nr = find_hit_rect(l, kNextSlide);
+            body.round(fr, px(6), g_hover == kPickFolder ? ui::kHover : ui::kPanel);
+            body.text(text_of(Text::ChooseFolder), fr, ui::kText, ui::font(11), DT_CENTER);
+            body.round(nr, px(6), g_hover == kNextSlide ? ui::kHover : ui::kPanel);
+            body.text(text_of(Text::NextBackground), nr, ui::kText, ui::font(11), DT_CENTER);
+            const int cur_min = wallpaper::slideshow_minutes();
+            for (int i = 0; i < 4; ++i) {
+                const int id = kIntervalBase + i;
+                RECT ir = find_hit_rect(l, id);
+                const bool sel = cur_min == kIntervals[i];
+                body.round(ir, px(6), sel ? ui::kAccent : (g_hover == id ? ui::kHover : ui::kPanel));
+                wchar_t buf[32];
+                wsprintfW(buf, L"%d %s", kIntervals[i], text_of(Text::MinutesShort));
+                COLORREF fg = sel ? (bright_color(ui::kAccent) ? RGB(16, 16, 16) : RGB(255, 255, 255)) : ui::kText;
+                body.text(buf, ir, fg, ui::font(11, sel), DT_CENTER);
             }
         }
     }
 
-    c.insert(body, l.view.left, l.view.top);
+    // Pre-bake alpha once into g_content so scroll/present is a pure BitBlt!
+    body.frosted(ui::kPanel);
+    g_content_dirty = false;
+}
 
-    // Draggable Fluent scrollbar
+static void present() {
+    if (!g_shown || !g_window) return;
+    const Layout &l = current_layout();
+    if (g_frame_dirty || !g_frame || g_frame->width != l.w || g_frame->height != l.h) paint_frame(l);
+    if (g_content_dirty || !g_content) paint_content(l);
+    Canvas &c = *g_frame;
+    const int vw = l.view.right - l.view.left, vh = l.view.bottom - l.view.top;
+    const int vx = Canvas::from_right ? l.w - l.view.left - vw : l.view.left;
+    BitBlt(c.dc, vx, l.view.top, vw, vh, g_content->dc, 0, g_scroll, SRCCOPY);
+
+    // Paint only the narrow scrollbar strip (not the whole window!).
+    const RECT edge{l.view.right, l.view.top, l.w - 1, l.view.bottom};
+    c.fill(edge, ui::kPanel);
     if (l.content_h > vh) {
         const RECT th = sb_thumb(l);
         const bool active = g_sb_drag || g_sb_hover;
@@ -658,12 +671,23 @@ static void draw() {
         const int x1 = l.w - px(4);
         c.round({x0, th.top, x1, th.bottom}, active ? px(3) : px(1), g_sb_drag ? ui::kAccent : ui::kFaint, active ? 230 : 160);
     }
+    c.opaque(edge);
 
-    c.panel(px(8), ui::kBorder);
-    const RECT work = ui::work_area();
-    int x = (work.left + work.right - l.w) / 2;
-    int y = std::max<int>(work.top + px(8), (work.top + work.bottom - l.h) / 2);
-    c.show(g_window, x, y);
+    if (!g_positioned) {
+        const RECT work = ui::work_area();
+        g_win_x = (work.left + work.right - l.w) / 2;
+        g_win_y = std::max<int>(work.top + px(8), (work.top + work.bottom - l.h) / 2);
+        c.show(g_window, g_win_x, g_win_y);
+        g_positioned = true;
+    } else {
+        c.show_here(g_window);
+    }
+}
+
+static void draw() {
+    g_frame_dirty = true;
+    g_content_dirty = true;
+    present();
 }
 
 static std::wstring pick_picture_file() {
@@ -857,7 +881,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             const int next = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(44) / WHEEL_DELTA, 0, std::max(0, l.content_h - vh));
             if (next != g_scroll) {
                 g_scroll = next;
-                draw();
+                present();
             }
             return 0;
         }
@@ -878,7 +902,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     g_scroll = clamped * (l.content_h - vh) / span;
                 }
                 SetCapture(w);
-                draw();
+                present();
                 return 0;
             }
             if (PtInRect(&l.view, p)) {
@@ -900,7 +924,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 int next = clamped * (l.content_h - vh) / span;
                 if (next != g_scroll) {
                     g_scroll = next;
-                    draw();
+                    present();
                 }
                 return 0;
             }
@@ -908,33 +932,42 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 int next = std::clamp<int>(g_drag_scroll - (p.y - g_drag_y), 0, std::max(0, l.content_h - vh));
                 if (next != g_scroll) {
                     g_scroll = next;
-                    draw();
+                    present();
                 }
                 return 0;
+            }
+            if (!g_tracking) {
+                TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
+                g_tracking = TrackMouseEvent(&t) != FALSE;
             }
             const bool hsb = l.content_h > vh && PtInRect(&l.sb_track, p);
             const int hov = hsb ? -1 : hit_at(l, p);
             if (hov != g_hover || hsb != g_sb_hover) {
+                const int prev = g_hover;
                 g_hover = hov;
                 g_sb_hover = hsb;
-                draw();
+                if (is_header_hit(prev) || is_header_hit(hov)) g_frame_dirty = true;
+                if (prev != hov && (!is_header_hit(prev) || !is_header_hit(hov))) g_content_dirty = true;
+                present();
             }
-            TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
-            TrackMouseEvent(&t);
             return 0;
         }
         case WM_MOUSELEAVE:
+            g_tracking = false;
             if (g_hover != -1 || g_sb_hover) {
+                const int prev = g_hover;
                 g_hover = -1;
                 g_sb_hover = false;
-                draw();
+                if (is_header_hit(prev)) g_frame_dirty = true;
+                if (prev >= 0 && !is_header_hit(prev)) g_content_dirty = true;
+                present();
             }
             return 0;
         case WM_LBUTTONUP: {
             if (g_sb_drag) {
                 g_sb_drag = false;
                 ReleaseCapture();
-                draw();
+                present();
                 return 0;
             }
             bool moved = g_dragging && std::abs(p.y - g_drag_y) > px(8);
@@ -962,6 +995,8 @@ void show() {
     load_recent_accents();
     g_shown = true;
     g_hover = -1;
+    g_tracking = false;
+    g_positioned = false;
     g_layout_dirty = true;
     g_thumb_dirty = true;
     draw();
@@ -976,12 +1011,16 @@ void hide() {
     g_dragging = false;
     g_sb_drag = false;
     g_sb_hover = false;
+    g_tracking = false;
+    g_positioned = false;
     if (g_window) ShowWindow(g_window, SW_HIDE);
     g_frame.reset();
-    g_body.reset();
+    g_content.reset();
     g_thumb.reset();
     g_thumb_dirty = true;
     g_layout_dirty = true;
+    g_frame_dirty = true;
+    g_content_dirty = true;
 }
 
 bool shown() { return g_shown; }
@@ -989,6 +1028,7 @@ bool shown() { return g_shown; }
 void fit() {
     g_layout_dirty = true;
     g_thumb_dirty = true;
+    g_positioned = false;
     if (g_shown) draw();
 }
 
