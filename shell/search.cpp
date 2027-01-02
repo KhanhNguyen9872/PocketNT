@@ -26,7 +26,8 @@ namespace search {
 
 static constexpr UINT kFound = WM_APP + 20;
 static constexpr UINT kFilesFound = WM_APP + 21;
-static constexpr UINT_PTR kSlide = 1;
+static constexpr UINT_PTR kSlide = 1, kTipTimer = 2;
+static int g_tip_key = 0;
 static constexpr wchar_t kRecentVal[] = L"SearchRecent";
 
 enum class Tab { All = 0, Apps = 1, Documents = 2, Settings = 3, Folders = 4, Photos = 5, Count = 6 };
@@ -1358,32 +1359,66 @@ static void context_menu(const Result &res, POINT at) {
     }
 }
 
-static void update_hover_tip() {
-    if (g_in_menu || g_dragging || g_sb_drag) {
-        taskbar::hide_tip();
-        return;
+static bool text_truncated(const std::wstring &s, int max_w, int pt, bool bold = false) {
+    if (s.empty() || max_w <= 0) return false;
+    Canvas m(1, 1);
+    SelectObject(m.dc, ui::font(pt, bold));
+    SIZE sz{};
+    GetTextExtentPoint32W(m.dc, s.c_str(), static_cast<int>(s.size()), &sz);
+    return sz.cx > max_w;
+}
+
+static int current_tip_key() {
+    if (g_in_menu || g_dragging || g_sb_drag) return 0;
+    if (g_hover_back) return 1;
+    if (g_hover_clear) return 2;
+    if (g_hover_more) return 3;
+    if (g_hover_top >= 0 && g_hover_top < static_cast<int>(g_top_apps.size())) {
+        const Result &ta = g_top_apps[g_hover_top];
+        if (text_truncated(ta.title, ta.rect.right - ta.rect.left - px(16), 11)) return 100 + g_hover_top;
     }
+    if (g_hover_left >= 0 && g_hover_left < static_cast<int>(g_results.size())) {
+        const Result &res = g_results[g_hover_left];
+        const int avail = res.rect.right - res.rect.left - (res.best_match ? px(66) : px(54));
+        if (text_truncated(res.title, avail, 12, res.best_match)) return 200 + g_hover_left;
+    }
+    return 0;
+}
+
+static void cancel_tip() {
+    g_tip_key = 0;
+    KillTimer(g_window, kTipTimer);
+    taskbar::hide_tip();
+}
+
+static void schedule_tip() {
+    const int key = current_tip_key();
+    if (key == g_tip_key) return;
+    taskbar::hide_tip();
+    KillTimer(g_window, kTipTimer);
+    g_tip_key = key;
+    if (key != 0) SetTimer(g_window, kTipTimer, 1000, nullptr);
+}
+
+static void show_scheduled_tip() {
+    KillTimer(g_window, kTipTimer);
+    if (!g_shown || g_in_menu || g_dragging || g_sb_drag || g_tip_key == 0) return;
     auto show_above = [](const RECT &r, const wchar_t *txt) {
         if (!txt || !*txt) return;
         POINT pt = Canvas::on_screen(g_window, {(r.left + r.right) / 2, r.top - px(4)});
         taskbar::show_tip(txt, pt.x, pt.y);
     };
-    if (g_hover_back) return show_above(back_rect(), text_of(Text::SearchAll));
-    if (g_hover_clear) return show_above(clear_rect(), text_of(Text::SearchClearRecent));
-    if (g_hover_more) return show_above(more_rect(), text_of(Text::TaskbarSettings));
-    if (g_hover_top >= 0 && g_hover_top < static_cast<int>(g_top_apps.size()))
+    if (g_tip_key == 1 && g_hover_back) return show_above(back_rect(), text_of(Text::SearchAll));
+    if (g_tip_key == 2 && g_hover_clear) return show_above(clear_rect(), text_of(Text::SearchClearRecent));
+    if (g_tip_key == 3 && g_hover_more) return show_above(more_rect(), text_of(Text::TaskbarSettings));
+    if (g_tip_key >= 100 && g_tip_key < 200 && g_hover_top == g_tip_key - 100 && g_hover_top < static_cast<int>(g_top_apps.size()))
         return show_above(g_top_apps[g_hover_top].rect, g_top_apps[g_hover_top].title.c_str());
-    if (g_hover_chip >= 0 && g_hover_chip < static_cast<int>(g_chips.size()))
-        return show_above(g_chips[g_hover_chip].rect, g_chips[g_hover_chip].label.c_str());
-    if (g_hover_left >= 0 && g_hover_left < static_cast<int>(g_results.size())) {
+    if (g_tip_key >= 200 && g_hover_left == g_tip_key - 200 && g_hover_left < static_cast<int>(g_results.size())) {
         const RECT lp = left_pane();
         RECT r = g_results[g_hover_left].rect;
         OffsetRect(&r, lp.left, lp.top - g_scroll);
-        const Result &res = g_results[g_hover_left];
-        std::wstring tip = res.path.empty() ? res.title : (res.title + L"  —  " + res.path);
-        return show_above(r, tip.c_str());
+        return show_above(r, g_results[g_hover_left].title.c_str());
     }
-    taskbar::hide_tip();
 }
 
 static void look() {
@@ -1444,7 +1479,7 @@ bool shown() { return g_shown; }
 void hide() {
     if (!g_shown) return;
     close_fmenu();
-    taskbar::hide_tip();
+    cancel_tip();
     g_shown = false;
     g_dragging = false;
     g_sb_drag = false;
@@ -1533,6 +1568,8 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kSlide) {
                 if (GetTickCount64() - g_opened >= ui::kSlideTime) KillTimer(w, kSlide);
                 place();
+            } else if (wp == kTipTimer) {
+                show_scheduled_tip();
             }
             return 0;
         case WM_ACTIVATE:
@@ -1598,6 +1635,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOUSEWHEEL: {
+            cancel_tip();
             const RECT lpane = left_pane();
             int max_scroll = std::max<int>(0, g_content_h - (lpane.bottom - lpane.top));
             g_scroll = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * px(44) / WHEEL_DELTA, 0, max_scroll);
@@ -1654,14 +1692,14 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_hover_clear = hclr;
                 g_hover_sb = hsb;
                 draw();
-                update_hover_tip();
+                schedule_tip();
             }
             TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
             TrackMouseEvent(&t);
             return 0;
         }
         case WM_MOUSELEAVE:
-            taskbar::hide_tip();
+            cancel_tip();
             if (g_hover_left != -1 || g_hover_hdr != -1 || g_hover_tab != -1 || g_hover_chip != -1 ||
                 g_hover_top != -1 || g_hover_action != -1 || g_hover_more || g_hover_back || g_hover_clear || g_hover_sb) {
                 g_hover_left = g_hover_hdr = g_hover_tab = g_hover_chip = g_hover_top = g_hover_action = -1;
@@ -1670,6 +1708,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_LBUTTONDOWN: {
+            cancel_tip();
             const RECT lpane = left_pane();
             const RECT tr = sb_track();
             if (g_content_h > (lpane.bottom - lpane.top) && PtInRect(&tr, p)) {
